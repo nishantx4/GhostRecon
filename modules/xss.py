@@ -406,6 +406,19 @@ class XSSModule(BaseModule):
 
         return False
 
+    def _capture_visual_evidence(self, poc_url, param):
+        """Best-effort playwright screenshot + JS-dialog capture (see
+        core/screenshot.py) — returns None immediately, cheaply, if
+        playwright isn't installed."""
+        try:
+            from core.screenshot import capture_url
+        except Exception:
+            return None
+        try:
+            return capture_url(poc_url, self.output_dir, f"xss_{param}", wait_ms=2000)
+        except Exception:
+            return None
+
     # ------------------------------------------------------------------
     def _report_finding(self, url, method, param, payload, context, in_get, params, data):
         if in_get:
@@ -437,6 +450,20 @@ class XSSModule(BaseModule):
             f"Method: {method}",
         ]
 
+        # Visual evidence (best-effort — no-op if playwright isn't
+        # installed): a JS dialog actually firing when the PoC URL loads in
+        # a real browser is the strongest confirmation short of an OOB
+        # callback that the payload EXECUTES, not just reflects unescaped —
+        # bumps this from 'high' to 'CONFIRMED' and attaches a screenshot.
+        confidence = "high"
+        if in_get:
+            visual = self._capture_visual_evidence(poc_url, param)
+            if visual:
+                evidence.append(f"Screenshot: {visual['path']}")
+                if visual["dialogs"]:
+                    confidence = "CONFIRMED"
+                    evidence.append(f"JS dialog fired on load: {visual['dialogs'][0][:200]!r}")
+
         added = self.db.add(
             title=title,
             severity="high",
@@ -450,7 +477,8 @@ class XSSModule(BaseModule):
                 "https://owasp.org/www-community/attacks/xss/",
                 "https://portswigger.net/web-security/cross-site-scripting",
             ],
-            confidence="high",
+            confidence=confidence,
+            confidence_score=98 if confidence == "CONFIRMED" else 80,
         )
         if added:
             self.found.append(url)

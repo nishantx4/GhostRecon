@@ -87,6 +87,7 @@ class SSRFModule(BaseModule):
 
         found += self._test_query_params(s, baseline_text)
         found += self._test_json_bodies(s, baseline_text)
+        found += self._test_oob(s)
 
         if found == 0:
             self.ui.info("No SSRF vulnerabilities detected.")
@@ -260,4 +261,135 @@ class SSRFModule(BaseModule):
                     time.sleep(self.delay)
                 if found > 10:
                     return found
+        return found
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _test_oob(self, s):
+        """
+        Blind/out-of-band SSRF confirmation via interactsh-client.
+
+        Every check above is in-band: it only catches SSRF into a sink that
+        reflects something recognizable back in the HTTP response. A sink
+        that fetches the URL and discards the result (webhook validators,
+        async image-fetch workers, "ping this URL" health checks) is
+        completely invisible to that approach — there's nothing to grep for.
+        Here we instead hand the target a URL under an interactsh domain we
+        control; if our interaction server later receives a DNS/HTTP hit
+        correlated to a specific probe's random label, the target
+        definitely made that outbound request. No response inspection
+        needed — this is proof, not inference, which is why it's reported
+        as CONFIRMED even where the in-band checks above could only ever
+        reach HIGH/MEDIUM.
+        """
+        from core.oast import OASTClient
+
+        oast = OASTClient(self.ui)
+        if not oast.available:
+            self.ui.info("interactsh-client not installed — skipping blind/OOB SSRF confirmation "
+                          "(in-band checks above still ran).")
+            return 0
+
+        self.ui.info("Starting interactsh session for blind/OOB SSRF confirmation...")
+        if not oast.start():
+            self.ui.warn("Could not establish an interactsh session — skipping OOB SSRF confirmation.")
+            return 0
+        self.ui.ok(f"OOB session ready: *.{oast.domain}")
+
+        probes = {}  # label -> (param, param_type, url_tested)
+
+        try:
+            # Query-string params — one OOB probe per candidate param name.
+            # Capped well below the in-band param list: each probe is a real
+            # outbound request PLUS shares one collective OOB wait window,
+            # so testing all ~30 SSRF_PARAMS here would mostly just make the
+            # module slower without meaningfully raising detection odds.
+            for param in SSRF_PARAMS[:15]:
+                label, oob_url = oast.label_url()
+                url = f"{self.base_url}?{param}={urllib.parse.quote(oob_url)}"
+                try:
+                    s.get(url, timeout=self.timeout)
+                except Exception:
+                    pass
+                probes[label] = (param, "parameter", url)
+                time.sleep(self.delay)
+
+            # JSON body properties from a discovered OpenAPI spec, same
+            # candidate-selection logic as _test_json_bodies.
+            api_endpoints = self.ctx.get("api_endpoints", [])
+            auth_headers = self.ctx.get("auth_headers", {})
+            probed_json = 0
+            for ep in api_endpoints:
+                if probed_json >= 10:
+                    break
+                method = ep.get("method", "POST")
+                if method not in ("POST", "PUT", "PATCH"):
+                    continue
+                json_props = ep.get("json_props", [])
+                candidate_props = [p for p in json_props
+                                    if any(hint in p.lower() for hint in SSRF_JSON_PROP_HINTS)]
+                if not candidate_props:
+                    continue
+                headers = dict(auth_headers)
+                for name, example in ep.get("header_params", []):
+                    if example:
+                        headers[name] = str(example)
+                for prop in candidate_props:
+                    if probed_json >= 10:
+                        break
+                    label, oob_url = oast.label_url()
+                    body = {p: "test" for p in json_props if p != prop}
+                    body[prop] = oob_url
+                    try:
+                        s.request(method, ep["url"], json=body, timeout=self.timeout, headers=headers)
+                    except Exception:
+                        pass
+                    probes[label] = (prop, "JSON body property", ep["url"])
+                    probed_json += 1
+                    time.sleep(self.delay)
+
+            if not probes:
+                return 0
+
+            self.ui.info(f"Sent {len(probes)} OOB probe(s) — waiting for callbacks...")
+            interactions = oast.poll(wait=15.0)
+        finally:
+            oast.stop()
+
+        found = 0
+        reported_labels = set()
+        for interaction in interactions:
+            label = oast.interaction_label(interaction)
+            if not label or label not in probes or label in reported_labels:
+                continue
+            reported_labels.add(label)
+            param, param_type, url = probes[label]
+            protocol = interaction.get("protocol", "dns/http")
+            self.db.add(
+                title=f"Blind SSRF (OOB-Confirmed) via '{param}' {param_type}",
+                severity="critical", url=url, module=self.NAME,
+                description=(
+                    f"The '{param}' {param_type} caused the server to make an outbound "
+                    f"{protocol} request to an interactsh domain we control — an out-of-band "
+                    "callback we received directly, independent of anything in the HTTP "
+                    "response. This proves the server fetches attacker-controlled URLs even "
+                    "where the response gives no indication of it (fire-and-forget webhook "
+                    "validators, async fetch workers, etc.)."
+                ),
+                remediation=(
+                    "Whitelist allowed URL schemes and destinations server-side. Block "
+                    "outbound requests to RFC1918/link-local ranges and cloud metadata IPs "
+                    "at the network level, regardless of what the response shows the caller."
+                ),
+                cvss="9.4",
+                confidence="CONFIRMED",
+                confidence_score=99,
+                validation_steps=["oob_probe_sent", "interaction_received", "label_correlated"],
+                evidence=[f"Protocol: {protocol}",
+                          f"Remote: {interaction.get('remote-address', interaction.get('remote_address', 'n/a'))}"],
+            )
+            self.ui.find("critical", f"Blind SSRF (OOB-confirmed) via '{param}'", url)
+            found += 1
+
+        if found == 0:
+            self.ui.info("No OOB SSRF callbacks received.")
         return found

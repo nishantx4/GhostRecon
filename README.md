@@ -9,7 +9,7 @@
   \_____|_| |_|\___/|___/\__|_|  \_\___|\___|___/|_| |_|
 ```
 
-# GhostRecon v3.0 👻
+# GhostRecon v4.0 👻
 
 **AI-Powered Bug Bounty Hunter & Vulnerability Scanner**
 
@@ -26,9 +26,35 @@
 
 ## 🤔 What is GhostRecon?
 
-GhostRecon v3.0 is a next-generation bug bounty and reconnaissance framework that marries traditional security tooling with an AI verification engine and a multi-stage statistical validator built to eliminate false positives. It detects **35 classes of vulnerabilities**, discovers and tests **pure JSON/XML REST APIs** (not just crawlable HTML sites), and can **propagate a live session across the whole scan** — so an auth-bypass found in one module is automatically reused by every module that runs after it, reaching authenticated-only endpoints that a stateless scanner would never see.
+GhostRecon v4.0 is a next-generation bug bounty and reconnaissance framework that marries traditional security tooling with an AI verification engine and a multi-stage statistical validator built to eliminate false positives. It detects **36 classes of vulnerabilities**, discovers and tests **pure JSON/XML REST APIs** (not just crawlable HTML sites), and can **propagate a live session across the whole scan** — so an auth-bypass found in one module is automatically reused by every module that runs after it, reaching authenticated-only endpoints that a stateless scanner would never see.
 
 Think of it as your personal ghost that haunts a target, validates findings to eliminate noise, and reports back everything it finds in real time. 👻
+
+---
+
+## 🆕 What's New in v4
+
+| Area | Upgrade |
+|---|---|
+| 🎯 **Blind/OOB SSRF** | Wires up `interactsh-client` for real out-of-band confirmation — proves a fire-and-forget webhook/async-fetch sink made an outbound request even when nothing comes back in the HTTP response. |
+| 🔑 **JWT key-confusion** | Discovers a target's JWKS/OIDC config, forges an `HS256` token HMAC-signed with the RSA *public* key's own bytes, and resubmits it live (classic `RS256→HS256` confusion). |
+| 🧨 **Real HTTP smuggling confirmation** | A raw-socket differential response-queue desync prober (CL.TE/TE.CL) that *proves* a desync by directly observing a smuggled marker come back, instead of only inferring one from timing. |
+| 🕵️ **IDOR object-ID harvesting** | Recon now harvests real UUIDs/numeric IDs seen in crawled pages, JS, and API responses, so IDOR testing finally works on UUID-keyed APIs instead of only ever guessing `1`/`2`. |
+| 👥 **Two-role differential access control** | `--header2`/`--cookie2` supply a second, separately-authenticated identity — IDOR cross-tests real broken-access-control between two distinct users, not just anon-vs-auth. |
+| 🔁 **Second-order / stored injection** | A new module submits a marked payload to a write sink (comment/profile/bio) and checks a *different* read endpoint in a *separate* request for unescaped persistence — stored XSS a single-request scanner can never see. |
+| 🔓 **OAuth redirect_uri bypass** | Live differential probing of `redirect_uri` validation (canary vs. subdomain/userinfo/query bypass variants) without needing to complete the full consent flow. |
+| ⚡ **Parallel modules** | Independent modules now run concurrently after recon (thread-pooled), cutting wall-clock scan time significantly instead of running ~30 modules strictly one after another. |
+| 🎚️ **Adaptive throttling** | `--delay` is now a floor, not a fixed number — a process-wide adaptive multiplier backs off automatically on 429/5xx/rising latency and relaxes once the target looks healthy again. |
+| 💾 **Incremental/cached recon** | Re-scanning the same target reuses cached subdomains/endpoints/JS-mined data instead of redoing the whole crawl from scratch (`--fresh-recon` to force a full re-crawl). |
+| 🧪 **Auto-verified exploit chains** | When a credential is captured mid-scan, GhostRecon now *actually tries it* against sensitive endpoints and reports "PROVEN" vs. the AI's "theorized" chain narrative. |
+| 📈 **Continuous/diff mode** | `--diff` compares this scan against the most recent previous scan of the same target and reports only what's new/fixed — built for monitoring a target over time. |
+| 🌐 **GraphQL federation + gRPC-Web awareness** | Probes Apollo Federation's `_service{sdl}` (leaks the full subgraph schema even when `__schema` introspection is disabled) and gRPC Server Reflection. |
+| 🩹 **CVE enrichment** | Fingerprinted `Server`/`X-Powered-By` versions are cross-referenced against the public NVD feed for free "known-CVE-for-this-version" findings. |
+| 📸 **Visual evidence** | Optional `playwright`-powered screenshots + JS-dialog capture for confirmed XSS, and iframe-render proof for clickjacking. |
+| 🗂️ **Multi-target scanning** | `--targets targets.txt` runs the same configuration against a whole scope list in sequence. |
+| 🚦 **CI/CD severity gating** | `--fail-on critical` exits non-zero when a finding at/above that severity is found — drop it straight into a pipeline step. |
+| 📋 **Named scan profiles** | `--save-profile NAME` / `--profile NAME` save and reuse a `--header`/`--modules`/`--threads`/... combo instead of retyping flags every time. |
+| 🐳 **Docker image** | A `Dockerfile` for consistent, reproducible external-tool behavior across machines/CI runners. |
 
 ---
 
@@ -36,8 +62,8 @@ Think of it as your personal ghost that haunts a target, validates findings to e
 
 | Feature | Description |
 |---|---|
-| 🎨 **Gorgeous Textual TUI** | Interactive 3-panel dashboard with a live module checklist (all 35 modules, driven by Quick/Standard/Full presets), live log streaming, and AI activity feed. |
-| 🛡️ **35 Scan Modules** | SQLi, NoSQL Injection, XSS, XXE, SSTI, LFI/Path Traversal, Command Injection, Prototype Pollution, Deserialization, IDOR, JWT attacks, Broken Auth, OAuth, Mass Assignment, GraphQL, HTTP Smuggling, Cache Poisoning, Host Header Injection, and more. |
+| 🎨 **Gorgeous Textual TUI** | Interactive 3-panel dashboard with a live module checklist (all 36 modules, driven by Quick/Standard/Full presets), live log streaming, and AI activity feed. |
+| 🛡️ **36 Scan Modules** | SQLi, NoSQL Injection, XSS, XXE, SSTI, LFI/Path Traversal, Command Injection, Prototype Pollution, Deserialization, IDOR, Second-Order/Stored Injection, JWT attacks, Broken Auth, OAuth, Mass Assignment, GraphQL, HTTP Smuggling, Cache Poisoning, Host Header Injection, and more. |
 | 🌐 **OpenAPI/Swagger-aware** | Auto-discovers and parses `/openapi.json`, `/swagger.json`, etc. Every injection module can then test real JSON body properties, XML bodies, and URL path parameters — not just HTML forms and query strings. This is what lets GhostRecon find bugs on pure REST APIs that have zero crawlable HTML. |
 | 🔑 **Live credential propagation** | When any module discovers a working credential — an auth-bypass SQLi that returns a real session token, a forged JWT the server accepts — it's captured automatically and reused by every module that runs afterward. Combine with `--header`/`--cookie` to seed your own session and scan authenticated areas end to end. |
 | 🧠 **Multi-stage Validator engine** | Differential (true/false/control) testing, Z-score statistical timing analysis, JSON-shape-aware structural diffing, DOM-context-aware reflection analysis, and AI semantic verification — all reusable by any module, not duplicated ad hoc per module. |
@@ -60,6 +86,9 @@ cd ghostrecon
 # 2. Install dependencies
 pip install -r requirements.txt
 
+# 2b. (Optional) Visual evidence — screenshots for confirmed XSS/clickjacking
+pip install playwright && playwright install chromium
+
 # 3. (Optional) Set your free NVIDIA NIM API key
 python ghostrecon.py --set-api nvapi-xxxx
 
@@ -67,9 +96,15 @@ python ghostrecon.py --set-api nvapi-xxxx
 python ghostrecon.py --help
 ```
 
+Or run it in Docker, for consistent external-tool behavior across machines/CI:
+```bash
+docker build -t ghostrecon .
+docker run --rm -v ghostrecon-tools:/root/.ghostrecon ghostrecon -t example.com --no-tui
+```
+
 > **Note:** Get a **free** NVIDIA NIM API key at 👉 [build.nvidia.com](https://build.nvidia.com/)
 
-External tools (`subfinder`, `katana`, `waybackurls`, `nuclei`) are downloaded automatically into `~/.ghostrecon/tools/bin` on first use — no Go toolchain or manual install needed. Pass `--no-auto-install` to disable this.
+External tools (`subfinder`, `katana`, `waybackurls`, `nuclei`, `interactsh-client`) are downloaded automatically into `~/.ghostrecon/tools/bin` on first use — no Go toolchain or manual install needed. Pass `--no-auto-install` to disable this.
 
 ---
 
@@ -104,7 +139,7 @@ python ghostrecon.py -t example.com --preset quick
 # Standard profile (the sensible default set — recon, sqli, xss, ssrf, lfi, idor, ...)
 python ghostrecon.py -t example.com --preset standard
 
-# Full profile (all 35 modules — thorough and loud)
+# Full profile (all 36 modules — thorough and loud)
 python ghostrecon.py -t example.com --preset full
 ```
 
@@ -120,8 +155,40 @@ python ghostrecon.py -t example.com --header "X-Auth-Token: abc123" --cookie "se
 
 # Repeat --header/--cookie as needed — every module (and the OpenAPI parser) uses them
 python ghostrecon.py -t example.com --header "Authorization: Bearer abc123" --header "X-Api-Version: 2"
+
+# Two-role differential IDOR/broken-access-control testing: supply a SECOND,
+# separately-authenticated identity with --header2/--cookie2
+python ghostrecon.py -t example.com --header "Authorization: Bearer <user-A-token>" \
+                                     --header2 "Authorization: Bearer <user-B-token>"
 ```
-If a module discovers a *working* credential mid-scan (e.g. an auth-bypass SQLi that returns a live token), it's captured and propagated automatically too — you don't have to already know it works.
+If a module discovers a *working* credential mid-scan (e.g. an auth-bypass SQLi that returns a live token, or a JWT forgery the server accepts), it's captured and propagated automatically too — you don't have to already know it works.
+
+### Multi-Target / Scope-List Scanning
+```bash
+# One target per line in targets.txt — scans them all in sequence
+python ghostrecon.py --targets targets.txt --no-tui
+```
+
+### Continuous / Diff Mode
+```bash
+# Compare against the most recent previous scan of this target — only shows what's new/fixed
+python ghostrecon.py -t example.com --diff
+```
+
+### CI/CD Severity Gating
+```bash
+# Exits non-zero if any critical (or above) finding is present — drop into a pipeline step
+python ghostrecon.py -t example.com --no-tui --fail-on critical
+```
+
+### Named Scan Profiles
+```bash
+# Save a header/module/thread combo once, reuse it forever
+python ghostrecon.py -t example.com --header "Authorization: Bearer abc" --modules sqli,xss,idor --save-profile mycorp
+
+python ghostrecon.py -t staging.example.com --profile mycorp
+python ghostrecon.py --list-profiles
+```
 
 ### Legacy Headless & Output Flags
 ```bash
@@ -133,6 +200,12 @@ python ghostrecon.py -t example.com --output-dir ./my_reports/
 
 # Skip auto-installing external tools
 python ghostrecon.py -t example.com --no-auto-install
+
+# Force a full re-crawl instead of reusing cached recon data for this target
+python ghostrecon.py -t example.com --fresh-recon
+
+# Run modules strictly sequentially instead of concurrently (debugging/determinism)
+python ghostrecon.py -t example.com --no-parallel
 ```
 
 ---

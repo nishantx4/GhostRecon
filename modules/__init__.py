@@ -3,6 +3,7 @@ GhostRecon modules package.
 BaseModule is the shared base class for all scan modules.
 """
 
+import collections
 import time
 import threading
 
@@ -17,6 +18,47 @@ except ImportError:
 # hammer a target. Spreads requests by at least `delay` seconds globally.
 _RATE_LOCK = threading.Lock()
 _LAST_REQUEST = [0.0]
+
+# ── Adaptive throttling ─────────────────────────────────────────────────────
+# --delay is a fixed floor, not a full rate-limiting strategy: it's the same
+# number whether the target is healthy and fast or already struggling. This
+# tracks response latency/status codes process-wide (fed by a response hook
+# attached to every session _session() hands out) and derives a multiplier
+# applied on top of --delay: back off automatically on 429/5xx or rising
+# latency, relax back toward the user's own --delay once the target looks
+# healthy again.
+_ADAPTIVE_LOCK = threading.Lock()
+_ADAPTIVE_STATE = {"multiplier": 1.0, "latencies": collections.deque(maxlen=25), "error_streak": 0}
+_BASELINE_LATENCY = [None]
+
+
+def _adaptive_response_hook(resp, *args, **kwargs):
+    try:
+        elapsed = resp.elapsed.total_seconds()
+    except Exception:
+        return resp
+    with _ADAPTIVE_LOCK:
+        state = _ADAPTIVE_STATE
+        if resp.status_code in (429, 503):
+            state["error_streak"] += 1
+            state["multiplier"] = min(8.0, state["multiplier"] * 1.8)
+        elif resp.status_code >= 500:
+            state["error_streak"] += 1
+            state["multiplier"] = min(6.0, state["multiplier"] * 1.3)
+        else:
+            state["error_streak"] = 0
+            state["latencies"].append(elapsed)
+            if len(state["latencies"]) >= 5:
+                recent = list(state["latencies"])[-5:]
+                avg_recent = sum(recent) / len(recent)
+                baseline = _BASELINE_LATENCY[0]
+                if baseline is None:
+                    _BASELINE_LATENCY[0] = avg_recent
+                elif avg_recent > baseline * 2.5:
+                    state["multiplier"] = min(5.0, state["multiplier"] * 1.15)  # target slowing — ease off
+                elif avg_recent < baseline * 1.3 and state["multiplier"] > 1.0:
+                    state["multiplier"] = max(1.0, state["multiplier"] * 0.9)   # healthy again — relax
+    return resp
 
 # Field names that plausibly hold a live session/API token in a JSON response.
 _TOKEN_FIELD_NAMES = {
@@ -121,24 +163,35 @@ class BaseModule:
             self.tool_runner = None
 
     def _throttle(self):
-        """Global rate limiter: ensure at least `delay` between any two requests."""
+        """Global rate limiter: ensure at least `delay * adaptive_multiplier`
+        between any two requests — the adaptive multiplier (see
+        _adaptive_response_hook above) stretches this out automatically when
+        the target looks like it's struggling, and relaxes it back down once
+        it recovers, instead of --delay being a single fixed number for the
+        whole scan."""
         if self.delay <= 0:
             return
         with _RATE_LOCK:
-            wait = self._next_allowed() - time.time()
+            effective_delay = self.delay * _ADAPTIVE_STATE["multiplier"]
+            wait = self._next_allowed(effective_delay) - time.time()
             if wait > 0:
                 time.sleep(wait)
             _LAST_REQUEST[0] = time.time()
 
-    def _next_allowed(self):
-        return _LAST_REQUEST[0] + self.delay
+    def _next_allowed(self, effective_delay=None):
+        d = self.delay if effective_delay is None else effective_delay
+        return _LAST_REQUEST[0] + d
 
     def _session(self):
         if not requests:
             return None
         s = requests.Session()
-        s.headers.update({"User-Agent": "Mozilla/5.0 GhostRecon/3.0"})
+        s.headers.update({"User-Agent": "Mozilla/5.0 GhostRecon/4.0"})
         s.verify = False
+        # Feeds the process-wide adaptive-throttle state from every request
+        # made through this session, regardless of which HTTP verb/helper a
+        # module used to send it.
+        s.hooks.setdefault("response", []).append(_adaptive_response_hook)
         return s
 
     def _get(self, url, params=None):

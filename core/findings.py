@@ -1,6 +1,7 @@
 """
 FindingsDB — central store for all vulnerabilities discovered during a scan
 """
+import threading
 from datetime import datetime
 
 
@@ -9,6 +10,11 @@ class FindingsDB:
         self.findings = []
         self._seen = set()
         self.event_callback = event_callback
+        # Modules now run concurrently (core/session.py parallelizes
+        # independent modules) — add() does a check-then-append on
+        # self._seen/self.findings that's only safe under a lock once more
+        # than one thread can call it at the same time.
+        self._lock = threading.Lock()
 
     def add(self, title, severity, url, module, description='', remediation='',
             cvss=None, evidence=None, references=None, confidence='MEDIUM',
@@ -17,10 +23,6 @@ class FindingsDB:
         Add a finding. Deduplicates on (title, url) pair.
         """
         key = (title.lower().strip(), url.lower().strip())
-        if key in self._seen:
-            return False
-        self._seen.add(key)
-
         sev = severity.lower()
         if sev not in ('critical', 'high', 'medium', 'low', 'info'):
             sev = 'info'
@@ -30,26 +32,30 @@ class FindingsDB:
         if conf not in ('CONFIRMED', 'HIGH', 'MEDIUM', 'LOW'):
             conf = 'MEDIUM'
 
-        finding = {
-            'id':               len(self.findings) + 1,
-            'title':            title,
-            'severity':         sev,
-            'url':              url,
-            'module':           module,
-            'description':      description,
-            'remediation':      remediation,
-            'cvss':             cvss,
-            'evidence':         evidence or [],
-            'references':       references or [],
-            'confidence':       conf,
-            'confidence_score': max(0, min(100, confidence_score)),
-            'validation_steps': validation_steps or [],
-            'external_tool':    external_tool,
-            'timestamp':        datetime.now().isoformat(),
-        }
-        
-        self.findings.append(finding)
-        
+        with self._lock:
+            if key in self._seen:
+                return False
+            self._seen.add(key)
+
+            finding = {
+                'id':               len(self.findings) + 1,
+                'title':            title,
+                'severity':         sev,
+                'url':              url,
+                'module':           module,
+                'description':      description,
+                'remediation':      remediation,
+                'cvss':             cvss,
+                'evidence':         evidence or [],
+                'references':       references or [],
+                'confidence':       conf,
+                'confidence_score': max(0, min(100, confidence_score)),
+                'validation_steps': validation_steps or [],
+                'external_tool':    external_tool,
+                'timestamp':        datetime.now().isoformat(),
+            }
+            self.findings.append(finding)
+
         if self.event_callback:
             try:
                 self.event_callback("finding_added", finding)

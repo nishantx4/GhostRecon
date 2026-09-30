@@ -15,6 +15,19 @@ from modules import BaseModule
 class ClickjackingModule(BaseModule):
     NAME = "Clickjacking"
 
+    def _capture_iframe_evidence(self):
+        """Best-effort playwright screenshot of the target actually
+        rendered inside a third-party iframe (see core/screenshot.py) —
+        returns None immediately, cheaply, if playwright isn't installed."""
+        try:
+            from core.screenshot import capture_iframe_embed
+        except Exception:
+            return None
+        try:
+            return capture_iframe_embed(self.base_url, self.output_dir, "clickjacking")
+        except Exception:
+            return None
+
     def run(self):
         self.ui.section("Clickjacking — Frame Protection Detection")
         if not requests:
@@ -43,6 +56,13 @@ class ClickjackingModule(BaseModule):
             return
 
         if not has_xfo and not has_frame_ancestors:
+            evidence = ["X-Frame-Options: missing", "CSP frame-ancestors: missing"]
+            confidence, confidence_score = "HIGH", 85
+            screenshot_path = self._capture_iframe_evidence()
+            if screenshot_path:
+                evidence.append(f"Screenshot (target rendered inside an iframe): {screenshot_path}")
+                confidence, confidence_score = "CONFIRMED", 96
+
             self.db.add(
                 title="Clickjacking — No Frame Protection",
                 severity="medium", url=self.base_url, module=self.NAME,
@@ -50,15 +70,18 @@ class ClickjackingModule(BaseModule):
                     "Neither X-Frame-Options nor Content-Security-Policy frame-ancestors "
                     "headers are set. The page can be embedded in an iframe on any domain, "
                     "enabling clickjacking/UI redressing attacks."
+                    + (" A screenshot confirms the page actually renders inside a third-party "
+                       "iframe with no visible restriction." if screenshot_path else "")
                 ),
                 remediation=(
                     "Set X-Frame-Options: DENY or SAMEORIGIN on all responses. "
                     "Additionally, set Content-Security-Policy: frame-ancestors 'self'."
                 ),
                 cvss="4.7",
-                confidence="HIGH",
-                confidence_score=85,
-                validation_steps=["xfo_missing", "csp_frame_ancestors_missing"],
+                confidence=confidence,
+                confidence_score=confidence_score,
+                validation_steps=["xfo_missing", "csp_frame_ancestors_missing"] + (["iframe_render_screenshotted"] if screenshot_path else []),
+                evidence=evidence,
             )
             self.ui.find("medium", "Clickjacking — Both protections missing", self.base_url)
         elif not has_xfo:

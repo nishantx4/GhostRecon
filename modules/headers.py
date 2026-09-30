@@ -32,6 +32,52 @@ class HeadersModule(BaseModule):
         "X-AspNet-Version": ("info", "Reveals ASP.NET version"),
     }
 
+    def _enrich_with_cves(self, header_name, header_value):
+        """
+        CVE enrichment: a fingerprinted 'Server: nginx/1.31.6'-style header
+        is cross-referenced against the public NVD feed for free
+        'known-vuln-version' findings — no local CVE database to maintain,
+        no extra scanning, just squeezing more value out of a banner we
+        already grabbed. Heuristic (keyword + version-string match, not a
+        precise CPE range check), so reported at MEDIUM confidence as a
+        manual-triage starting point, not a guaranteed-affected verdict.
+        """
+        try:
+            from core.cve_enrichment import parse_product_version, lookup_cves
+        except Exception:
+            return
+
+        for product, version in parse_product_version(header_value):
+            try:
+                cves = lookup_cves(product, version)
+            except Exception:
+                cves = []
+            for cve in cves:
+                score = cve.get("cvss") or 0
+                sev = ("critical" if score >= 9 else "high" if score >= 7 else
+                       "medium" if score >= 4 else "low")
+                self.db.add(
+                    title=f"Known CVE For Fingerprinted Software: {cve['id']} ({product} {version})",
+                    severity=sev, url=self.base_url, module=self.NAME,
+                    description=(
+                        f"The '{header_name}' header discloses {product} {version}. {cve['id']} "
+                        f"(CVSS {score or 'N/A'}) is a publicly known CVE whose description/"
+                        f"affected-configuration list mentions this exact version: {cve['summary']}"
+                    ),
+                    remediation=(
+                        f"Verify whether this specific deployment is actually affected by "
+                        f"{cve['id']} and patch/upgrade {product} if so. Also consider hiding "
+                        f"the '{header_name}' header to reduce fingerprinting surface regardless."
+                    ),
+                    cvss=str(score) if score else None,
+                    confidence="MEDIUM", confidence_score=55,
+                    validation_steps=["version_fingerprinted_from_header",
+                                       "cve_keyword_and_version_matched_in_nvd"],
+                    evidence=[f"Header: {header_name}: {header_value}", f"CVE: {cve['url']}"],
+                    references=[cve["url"]],
+                )
+                self.ui.find(sev, f"{cve['id']} — {product} {version}", self.base_url)
+
     def run(self):
         self.ui.section("Security Headers Analysis")
         if not requests:
@@ -122,6 +168,7 @@ class HeadersModule(BaseModule):
                     remediation=f"Remove or obscure the '{header}' response header.",
                     confidence="high",
                 )
+                self._enrich_with_cves(header, val)
 
         # Check for insecure cookies
         # Need to properly parse Set-Cookie headers as there could be multiple

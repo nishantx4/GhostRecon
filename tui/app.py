@@ -5,10 +5,10 @@ from tui.screens.dashboard import DashboardScreen
 from tui.screens.report_view import ReportViewScreen
 
 class GhostReconApp(App):
-    """Main Textual application for GhostRecon v3.0."""
+    """Main Textual application for GhostRecon v4.0."""
     
     CSS_PATH = "styles/ghostrecon.tcss"
-    TITLE = "GhostRecon v3.0"
+    TITLE = "GhostRecon v4.0"
     
     BINDINGS = [
         ("q", "quit", "Quit"),
@@ -86,6 +86,12 @@ class GhostReconApp(App):
             auto_install_tools=self.scan_config.get("auto_install_tools", True),
             auth_headers=self.scan_config.get("auth_headers"),
             auth_cookies=self.scan_config.get("auth_cookies"),
+            auth_headers_b=self.scan_config.get("auth_headers_b"),
+            auth_cookies_b=self.scan_config.get("auth_cookies_b"),
+            parallel_modules=self.scan_config.get("parallel_modules", True),
+            module_workers=self.scan_config.get("module_workers"),
+            fresh_recon=self.scan_config.get("fresh_recon", False),
+            recon_cache_ttl=self.scan_config.get("recon_cache_ttl", 6 * 3600),
         )
         try:
             session.run()

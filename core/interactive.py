@@ -13,7 +13,7 @@ class InteractiveMenu:
         self.modules = []
 
     def run(self):
-        self.ui.section("Interactive Mode — GhostRecon v3")
+        self.ui.section("Interactive Mode — GhostRecon v4")
 
         # 1. Get Target
         while not self.target:

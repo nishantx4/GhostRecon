@@ -29,6 +29,26 @@ from modules import BaseModule
 # crawlable links) is otherwise completely invisible to every injection
 # module, since they only ever learn about params via HTML forms/query
 # strings/mined JS.
+# Real object-ID harvesting — feeds idor.py so it can test UUID-keyed APIs
+# instead of only ever guessing literal 1/2. Numeric ids need a "this looks
+# like an identifier, not just any number" key hint nearby to avoid
+# harvesting every price/quantity/timestamp on the page; UUIDs are
+# distinctive enough on their own.
+UUID_RE = re.compile(
+    r'\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
+)
+ID_KV_RE = re.compile(
+    # Hex/UUID-shaped alternative tried FIRST: since digits are also valid
+    # hex characters, putting the plain \d{2,12} alternative first would
+    # let regex alternation short-circuit on just the leading digit-run of
+    # a longer hyphenated UUID value (e.g. capturing "550" out of
+    # "550e8400-e29b-...") instead of the full value.
+    r'"(?:id|uuid|_id|guid|userId|user_id|orderId|order_id|accountId|account_id|'
+    r'docId|doc_id|itemId|item_id|objectId|object_id)"\s*:\s*"?([0-9a-fA-F-]{8,36}|\d{2,12})"?',
+    re.I,
+)
+MAX_HARVESTED_IDS = 300
+
 API_SPEC_PATHS = [
     "/openapi.json", "/openapi.yaml", "/openapi.yml",
     "/swagger.json", "/swagger.yaml",
@@ -89,6 +109,27 @@ class ReconModule(BaseModule):
         except Exception:
             pass
 
+        # ── Incremental/cached recon ────────────────────────────────────
+        # A fresh-enough cache skips the crawl/subdomain-enum/JS-mining/
+        # API-spec-discovery phases entirely and loads their results
+        # straight into ctx — --fresh-recon (ctx['no_recon_cache']) or an
+        # empty/expired cache falls through to a normal full recon below.
+        if not self.ctx.get("no_recon_cache"):
+            from core.recon_cache import load as load_recon_cache
+            cached = load_recon_cache(self.target, ttl=self.ctx.get("recon_cache_ttl", 6 * 3600))
+            if cached:
+                self.ctx.update(cached)
+                self.base_url = cached.get("base_url") or f"https://{self.target}"
+                self.endpoints = set(cached.get("endpoints", []))
+                self.forms = cached.get("forms", [])
+                self.ui.ok(
+                    f"Using cached recon for {self.target} — {len(self.endpoints)} endpoint(s), "
+                    f"{len(self.ctx.get('subdomains', []))} subdomain(s), "
+                    f"{len(self.ctx.get('harvested_object_ids', []))} object ID(s) "
+                    f"(pass --fresh-recon to force a full re-crawl)"
+                )
+                return
+
         # Resolve real base URL (HTTP vs HTTPS auto-detect)
         self.ui.info(f"Resolving base URL for {self.target} ...")
         self.base_url = self._resolve_base_url()
@@ -133,7 +174,15 @@ class ReconModule(BaseModule):
             self.ui.blank()
 
         self.ctx["endpoints"] = ep_list
-        self.ui.ok(f"Recon complete — {len(ep_list)} endpoints, {len(self.forms)} forms discovered")
+        harvested = self.ctx.get("harvested_object_ids", set())
+        self.ui.ok(f"Recon complete — {len(ep_list)} endpoints, {len(self.forms)} forms, "
+                    f"{len(harvested)} object ID(s) harvested")
+
+        try:
+            from core.recon_cache import save as save_recon_cache
+            save_recon_cache(self.target, self.ctx)
+        except Exception:
+            pass
 
     def _crawl(self, url, depth=2):
         if depth == 0 or url in self.visited:
@@ -152,6 +201,7 @@ class ReconModule(BaseModule):
         # Extract links and forms
         links = self._extract_links(resp.text, url)
         self._extract_forms(resp.text, url)
+        self._harvest_object_ids(resp.text)
 
         # Recurse into same-domain links
         for link in links:
@@ -204,6 +254,28 @@ class ReconModule(BaseModule):
             if inputs:
                 self.forms.append({"action": action, "method": method, "inputs": inputs})
                 self.endpoints.add(action)
+
+    def _harvest_object_ids(self, text):
+        """
+        Scan a page/JS body for real object identifiers — UUIDs anywhere,
+        plus numeric/hex values sitting next to an id-shaped JSON key. Feeds
+        ctx['harvested_object_ids'] so idor.py can swap in IDs that actually
+        exist (including on UUID-keyed APIs, which literal 1/2 guessing can
+        never touch) instead of only ever probing sequential integers.
+        """
+        if not text:
+            return
+        bucket = self.ctx.setdefault("harvested_object_ids", set())
+        if len(bucket) >= MAX_HARVESTED_IDS:
+            return
+        for m in UUID_RE.finditer(text):
+            bucket.add(m.group(0).lower())
+            if len(bucket) >= MAX_HARVESTED_IDS:
+                return
+        for m in ID_KV_RE.finditer(text):
+            bucket.add(m.group(1))
+            if len(bucket) >= MAX_HARVESTED_IDS:
+                return
 
     def _probe_common_paths(self):
         """
@@ -277,6 +349,7 @@ class ReconModule(BaseModule):
                 resp = self.session.get(url, timeout=probe_timeout, allow_redirects=True)
                 if resp.status_code not in (404, 410):
                     self._extract_forms(resp.text, url)
+                    self._harvest_object_ids(resp.text)
                     if self.verbose:
                         self.ui.info(f"  [{resp.status_code}] {url}")
                 time.sleep(self.delay * 0.5)  # half delay for probing
@@ -316,6 +389,7 @@ class ReconModule(BaseModule):
             if not resp or resp.status_code != 200:
                 continue
             text = resp.text
+            self._harvest_object_ids(text)
 
             for m in path_re.finditer(text):
                 path = m.group(1)

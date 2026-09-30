@@ -1,0 +1,16 @@
+.git
+.gitignore
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+ghostrecon_output/
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.vscode/
+.idea/
+*.md
+!README.md

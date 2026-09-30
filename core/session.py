@@ -4,6 +4,7 @@ ScanSession — orchestrates all scan modules, manages findings, triggers AI ana
 import os
 import time
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import core.config as config
@@ -25,6 +26,7 @@ from modules.jwt        import JWTModule
 from modules.broken_auth import BrokenAuthModule
 from modules.oauth      import OAuthModule
 from modules.idor       import IDORModule
+from modules.second_order import SecondOrderModule
 # Phase 4: Data & Input Validation
 from modules.params     import ParamModule
 from modules.js_analysis import JSModule
@@ -69,6 +71,7 @@ MODULE_MAP = {
     'broken_auth': BrokenAuthModule,
     'oauth':     OAuthModule,
     'idor':      IDORModule,
+    'second_order': SecondOrderModule,
     'params':    ParamModule,
     'js':        JSModule,
     'upload':    FileUploadModule,
@@ -109,6 +112,7 @@ MODULE_LABELS = {
     'broken_auth': 'Broken Authentication',
     'oauth':      'OAuth Misconfiguration',
     'idor':       'IDOR',
+    'second_order': 'Second-Order / Stored Injection',
     'params':     'Parameter Tampering',
     'js':         'JS Analysis',
     'upload':     'File Upload',
@@ -157,11 +161,21 @@ class ScanSession:
                  output_dir='./ghostrecon_output', output_file=None,
                  threads=10, timeout=10, delay=0.5, verbose=False, ui=None,
                  event_callback=None, auto_install_tools=True,
-                 auth_headers=None, auth_cookies=None):
+                 auth_headers=None, auth_cookies=None,
+                 auth_headers_b=None, auth_cookies_b=None,
+                 parallel_modules=True, module_workers=None,
+                 fresh_recon=False, recon_cache_ttl=6 * 3600,
+                 diff_mode=False):
         self.target     = self._normalize_target(target)
         self.api_key    = api_key
         self.auth_headers = dict(auth_headers or {})
         self.auth_cookies = dict(auth_cookies or {})
+        # Second identity — a separately-authenticated user's credentials
+        # (--header2/--cookie2). Enables real two-role differential IDOR/
+        # broken-access-control testing (idor.py) instead of only ever
+        # testing anonymous-vs-authenticated.
+        self.auth_headers_b = dict(auth_headers_b or {})
+        self.auth_cookies_b = dict(auth_cookies_b or {})
         # Default profile: full scan
         # `modules is None` means "not specified" -> default to everything.
         # An explicit `[]` must stay empty, not silently balloon into a full
@@ -175,6 +189,17 @@ class ScanSession:
         self.timeout    = timeout
         self.delay      = delay
         self.verbose    = verbose
+        # Modules run concurrently by default (independent modules mostly
+        # only READ ctx after recon populates it) — cuts wall-clock scan
+        # time significantly since a full-preset scan previously ran ~30
+        # modules strictly one after another. --no-parallel / parallel_modules=False
+        # restores the old strictly-sequential behavior when deterministic
+        # module ordering matters more than speed (e.g. debugging).
+        self.parallel_modules = parallel_modules
+        self.module_workers = module_workers or max(2, min(8, threads))
+        self.fresh_recon = fresh_recon
+        self.recon_cache_ttl = recon_cache_ttl
+        self.diff_mode = diff_mode
         self.ui         = ui or UI()
         self.start_time = None
         self.event_callback = event_callback # For TUI updates
@@ -199,6 +224,8 @@ class ScanSession:
             wanted += ['subfinder', 'katana', 'waybackurls']
         if 'nuclei' in self.modules:
             wanted.append('nuclei')
+        if 'ssrf' in self.modules:
+            wanted.append('interactsh-client')
         wanted = sorted(set(wanted))
         if not wanted:
             return
@@ -244,12 +271,21 @@ class ScanSession:
             self.context['auth_headers'] = dict(self.auth_headers)
         if self.auth_cookies:
             self.context['auth_cookies'] = dict(self.auth_cookies)
+        if self.auth_headers_b:
+            self.context['auth_headers_b'] = dict(self.auth_headers_b)
+        if self.auth_cookies_b:
+            self.context['auth_cookies_b'] = dict(self.auth_cookies_b)
 
         self.ui.section(f"Starting GhostRecon against: {self.target}")
         self.ui.info(f"Modules: {len(self.modules)} enabled")
         self.ui.info(f"AI Analysis: {'Enabled — NVIDIA NIM (' + config.get_model() + ')' if self.api_key else 'Local engine (no API key set)'}")
         if self.auth_headers or self.auth_cookies:
             self.ui.info(f"Auth context: {len(self.auth_headers)} header(s), {len(self.auth_cookies)} cookie(s) supplied")
+        if self.auth_headers_b or self.auth_cookies_b:
+            self.ui.info(f"Second identity: {len(self.auth_headers_b)} header(s), {len(self.auth_cookies_b)} cookie(s) "
+                          f"— two-role differential IDOR testing enabled")
+        self.context['no_recon_cache'] = self.fresh_recon
+        self.context['recon_cache_ttl'] = self.recon_cache_ttl
         self.ui.blank()
 
         # ── External tool auto-install (subfinder/katana/waybackurls/nuclei) ──
@@ -263,56 +299,202 @@ class ScanSession:
         self.context['baseline_profile'] = profile
         self._emit("profiling_complete", profile)
 
-        # ── Run modules in order ──
-        total_mods = len([m for m in self.modules if m in MODULE_MAP and m != 'report'])
-        done = 0
-        for mod_name in self.modules:
-            if mod_name not in MODULE_MAP:
-                self.ui.warn(f"Unknown module '{mod_name}' — skipping")
-                continue
-                
-            self._emit("module_started", {"module": mod_name})
-            
-            try:
-                ModClass = MODULE_MAP[mod_name]
-                mod = ModClass(
-                    target=self.target,
-                    db=self.db,
-                    ui=self.ui,
-                    context=self.context,
-                    timeout=self.timeout,
-                    delay=self.delay,
-                    threads=self.threads,
-                    verbose=self.verbose,
-                    ai=self.ai,
-                    output_dir=self.output_dir,
-                )
-                
-                # Pass event callback down if module supports it
-                if hasattr(mod, 'event_callback'):
-                    mod.event_callback = self.event_callback
-                    
-                mod.run()
-                
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:
-                self.ui.error(f"Module '{mod_name}' crashed: {e}")
-                if self.verbose:
-                    import traceback
-                    traceback.print_exc()
-                self._emit("module_failed", {"module": mod_name, "error": str(e)})
-                continue
-                
-            self._emit("module_completed", {"module": mod_name})
+        # ── Run modules ──
+        # 'recon' (if selected) always runs first, alone: almost every other
+        # module reads ctx['endpoints']/['forms']/['api_endpoints']/
+        # ['harvested_object_ids'], which only recon populates. 'report' (if
+        # explicitly listed here rather than run via _save_results) always
+        # runs last, alone, since it summarizes everything else. Everything
+        # in between is largely independent (each module mostly only READS
+        # shared ctx once recon has run) and — unless --no-parallel was
+        # passed — runs concurrently, which is what actually cuts wall-clock
+        # time on a big preset instead of running ~30 modules strictly one
+        # after another.
+        ordered   = [m for m in self.modules if m in MODULE_MAP]
+        for m in self.modules:
+            if m not in MODULE_MAP:
+                self.ui.warn(f"Unknown module '{m}' — skipping")
+
+        recon_first = [m for m in ordered if m == 'recon']
+        report_last = [m for m in ordered if m == 'report']
+        rest        = [m for m in ordered if m not in ('recon', 'report')]
+
+        for mod_name in recon_first:
+            self._run_module(mod_name)
+
+        if rest:
+            if self.parallel_modules and len(rest) > 1:
+                workers = max(1, min(self.module_workers, len(rest)))
+                self.ui.info(f"Running {len(rest)} module(s) concurrently (workers={workers})...")
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {pool.submit(self._run_module, m): m for m in rest}
+                    for future in as_completed(futures):
+                        future.result()  # exceptions are already caught/reported inside _run_module
+            else:
+                for mod_name in rest:
+                    self._run_module(mod_name)
+
+        for mod_name in report_last:
+            self._run_module(mod_name)
 
         # ── AI Chain Analysis ──
         self._run_ai_chain_analysis()
 
+        # ── Auto-verified exploit chains ──
+        self._attempt_chain_verification()
+
         # ── Final summary ──
         self._print_summary()
-        self._save_results()
+        json_path = self._save_results()
+        if self.diff_mode:
+            self._print_diff_summary(json_path)
         self._emit("scan_completed", {"duration": time.time() - self.start_time, "findings": len(self.db.findings)})
+
+    def _attempt_chain_verification(self):
+        """
+        Auto-verified exploit chains. The AI chain analysis above writes a
+        narrative about what COULD be chained — this actually attempts the
+        highest-value chain LIVE when we have what it takes: a credential
+        captured mid-scan (JWT forgery, SQLi auth-bypass, ...) plus a
+        plausible sensitive endpoint. Fires the same request both without
+        and with the captured credential; if the unauthenticated request is
+        gated (401/403) and the credentialed one succeeds, that's a PROVEN
+        end-to-end chain, not a theorized one.
+        """
+        captured = self.context.get('captured_credentials', [])
+        if not captured:
+            return
+
+        try:
+            import requests
+        except ImportError:
+            return
+
+        self.ui.section("Auto-Verified Exploit Chain")
+        self._emit("phase_started", {"name": "Chain Verification"})
+
+        sensitive_hints = ["admin", "account", "profile", "settings", "user", "dashboard",
+                            "manage", "config", "billing", "order", "api"]
+        candidates = [e for e in self.context.get('endpoints', [])
+                      if any(h in e.lower() for h in sensitive_hints)][:15]
+        if not candidates:
+            self.ui.info("No sensitive-looking endpoint discovered to verify a captured credential against.")
+            return
+
+        verified = 0
+        for cred in captured[:3]:  # a confirmation step, not a full re-scan
+            headers, cookies = {}, {}
+            if cred['kind'] == 'header' and isinstance(cred['value'], dict):
+                headers = dict(cred['value'])
+            elif cred['kind'] == 'bearer' and isinstance(cred['value'], str):
+                headers = {"Authorization": f"Bearer {cred['value']}"}
+            elif cred['kind'] == 'cookie' and isinstance(cred['value'], dict):
+                cookies = dict(cred['value'])
+            else:
+                continue
+
+            for ep in candidates:
+                try:
+                    unauth_resp = requests.get(ep, timeout=self.timeout, verify=False)
+                    auth_resp = requests.get(ep, timeout=self.timeout, headers=headers, cookies=cookies, verify=False)
+                except Exception:
+                    continue
+
+                unauth_gated = unauth_resp.status_code in (401, 403)
+                auth_succeeds = auth_resp.status_code == 200 and len(auth_resp.text) > 100
+
+                if unauth_gated and auth_succeeds:
+                    self.db.add(
+                        title="PROVEN Exploit Chain — Captured Credential Grants Authenticated Access",
+                        severity="critical", url=ep, module="Chain Verification",
+                        description=(
+                            f"A credential captured during this scan ({cred['source']}, via {cred['module']}) "
+                            f"was used LIVE against {ep}, which rejects unauthenticated requests "
+                            f"({unauth_resp.status_code}) but returned 200 with the captured credential. "
+                            "This is a PROVEN end-to-end exploit chain, not a theoretical one — the "
+                            "underlying vulnerability that produced this credential has real, "
+                            "confirmed downstream impact."
+                        ),
+                        remediation="Fix the root-cause credential-disclosure/forgery vulnerability (see the originating finding) — this confirms it grants real authenticated access.",
+                        cvss="9.8", confidence="CONFIRMED", confidence_score=99,
+                        validation_steps=["credential_captured_mid_scan", "unauth_request_rejected",
+                                           "credentialed_request_succeeded_live"],
+                        evidence=[f"Credential source: {cred['source']}",
+                                  f"Unauth status: {unauth_resp.status_code}", f"Auth status: {auth_resp.status_code}"],
+                    )
+                    self.ui.find("critical", f"PROVEN exploit chain → {ep}", ep)
+                    verified += 1
+                    time.sleep(self.delay)
+
+        if verified == 0:
+            self.ui.info("No live chain could be independently verified this run — chains in the AI analysis above remain theorized.")
+        else:
+            self.ui.ok(f"{verified} exploit chain(s) independently PROVEN live.")
+
+    def _print_diff_summary(self, json_path):
+        """Continuous/diff mode (--diff): compare this scan's findings
+        against the most recent previous scan of the same target, so a
+        target you monitor repeatedly shows only what's actually changed
+        instead of the full finding set every single time."""
+        from core.diff import find_previous_report, diff_findings
+
+        prev_path = find_previous_report(self.output_dir, self.target, exclude_path=json_path)
+        if not prev_path:
+            self.ui.info("Diff mode: no previous scan found for this target — this run is the new baseline.")
+            return
+
+        result = diff_findings(prev_path, self.db.findings)
+        self.ui.section("Diff — Changes Since Last Scan")
+        self.ui.info(f"Previous scan: {os.path.basename(prev_path)}"
+                      + (f" ({result['previous_scan_time']})" if result.get('previous_scan_time') else ""))
+        self.ui.panel("Diff Summary", [
+            f"New findings   : {len(result['new'])}",
+            f"Fixed findings : {len(result['fixed'])}",
+            f"Unchanged      : {len(result['unchanged'])}",
+        ])
+        if result['new']:
+            self.ui.subsection("New Since Last Scan")
+            for f in result['new'][:20]:
+                self.ui.find(f['severity'], f['title'], f.get('url', ''))
+        if result['fixed']:
+            self.ui.subsection("Fixed Since Last Scan")
+            for f in result['fixed'][:20]:
+                self.ui.bullet(f"[RESOLVED] [{f['severity'].upper()}] {f['title']} — {f.get('url', '')}")
+
+        self._emit("diff_summary", {"new": len(result['new']), "fixed": len(result['fixed']),
+                                     "unchanged": len(result['unchanged'])})
+
+    def _run_module(self, mod_name):
+        """Instantiate and run a single module. Safe to call from a worker
+        thread — all exceptions (including KeyboardInterrupt propagation
+        concerns) are handled here so a crashed/interrupted module can't
+        take down the whole ThreadPoolExecutor batch."""
+        self._emit("module_started", {"module": mod_name})
+        try:
+            ModClass = MODULE_MAP[mod_name]
+            mod = ModClass(
+                target=self.target,
+                db=self.db,
+                ui=self.ui,
+                context=self.context,
+                timeout=self.timeout,
+                delay=self.delay,
+                threads=self.threads,
+                verbose=self.verbose,
+                ai=self.ai,
+                output_dir=self.output_dir,
+            )
+            if hasattr(mod, 'event_callback'):
+                mod.event_callback = self.event_callback
+            mod.run()
+        except Exception as e:
+            self.ui.error(f"Module '{mod_name}' crashed: {e}")
+            if self.verbose:
+                import traceback
+                traceback.print_exc()
+            self._emit("module_failed", {"module": mod_name, "error": str(e)})
+            return
+        self._emit("module_completed", {"module": mod_name})
 
     def _run_ai_chain_analysis(self):
         if not self.db.findings:
@@ -410,6 +592,8 @@ class ScanSession:
                 f.write(f"#!/bin/bash\n# GhostRecon Command Runbook — {self.target}\n# Generated: {datetime.now().isoformat()}\n\n")
                 f.write('\n'.join(cmds))
             self.ui.ok(f"Command runbook saved: {cmd_path}")
+
+        return json_path
 
     def save_partial(self):
         """Called on KeyboardInterrupt to preserve what we have"""

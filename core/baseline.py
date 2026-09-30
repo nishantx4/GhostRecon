@@ -197,7 +197,7 @@ class BaselineProfiler:
         self.session = None
         if _requests:
             self.session = _requests.Session()
-            self.session.headers.update({"User-Agent": "Mozilla/5.0 GhostRecon/3.0"})
+            self.session.headers.update({"User-Agent": "Mozilla/5.0 GhostRecon/4.0"})
             self.session.verify = False
 
     def profile(self) -> BaselineProfile:

@@ -81,7 +81,7 @@ class Validator:
         try:
             import requests
             s = requests.Session()
-            s.headers.update({"User-Agent": "Mozilla/5.0 GhostRecon/3.0"})
+            s.headers.update({"User-Agent": "Mozilla/5.0 GhostRecon/4.0"})
             s.verify = False
             return s
         except ImportError:

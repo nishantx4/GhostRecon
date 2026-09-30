@@ -27,7 +27,7 @@ class TargetSetupScreen(Screen):
 
         yield ScrollableContainer(
             Static(BANNER, classes="banner", markup=True),
-            Static(f"AI BUG BOUNTY HUNTER · v3.0  —  {TAGLINE.strip()}", classes="subtitle"),
+            Static(f"AI BUG BOUNTY HUNTER · v4.0  —  {TAGLINE.strip()}", classes="subtitle"),
             Vertical(
                 Label("Target Domain:", classes="section-label"),
                 Input(placeholder="example.com", id="target_input"),

@@ -92,6 +92,7 @@ class GhostReconApp(App):
             module_workers=self.scan_config.get("module_workers"),
             fresh_recon=self.scan_config.get("fresh_recon", False),
             recon_cache_ttl=self.scan_config.get("recon_cache_ttl", 6 * 3600),
+            sign_reports=self.scan_config.get("sign_reports", False),
         )
         try:
             session.run()

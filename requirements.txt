@@ -12,6 +12,14 @@ pyyaml>=6.0
 websocket-client>=1.7
 
 # Optional — visual evidence (screenshots) for confirmed XSS/clickjacking
-# findings. Everything degrades gracefully if this isn't installed.
-# Install with: pip install playwright && playwright install chromium
+# findings, DOM-based XSS testing (modules/dom_xss.py), and live OAuth PKCE
+# testing (modules/oauth.py). Everything degrades gracefully if this isn't
+# installed. Install with: pip install playwright && playwright install chromium
 # playwright>=1.40
+
+# Optional — real gRPC reflection-based enumeration + fuzzing
+# (modules/graphql.py). Everything degrades gracefully if these aren't
+# installed. Install with: pip install grpcio grpcio-reflection protobuf
+# grpcio>=1.60
+# grpcio-reflection>=1.60
+# protobuf>=4.25

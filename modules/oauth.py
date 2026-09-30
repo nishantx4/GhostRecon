@@ -1,14 +1,28 @@
 """
 OAuthModule — GhostRecon module.
-Detects OAuth 2.0 configuration flaws, plus a LIVE redirect_uri validation
-probe that doesn't require completing the full consent flow (which would
-need real user credentials/browser automation to test properly — still a
-gap, tracked separately). redirect_uri validation is independently
-testable: an unauthenticated GET to the authorization endpoint with a
-manipulated redirect_uri already reveals whether the server does exact
-allow-list matching or something weaker (substring/suffix/prefix), via a
-differential canary comparison.
+Detects OAuth 2.0 configuration flaws, plus two LIVE probes:
+
+  - redirect_uri validation: an unauthenticated GET to the authorization
+    endpoint with a manipulated redirect_uri reveals whether the server
+    does exact allow-list matching or something weaker (substring/suffix/
+    prefix), via a differential canary comparison — no login needed.
+
+  - PKCE verifier enforcement: when the scan already has an authenticated
+    session (--cookie/--header), a real headless browser (playwright —
+    optional dependency, see core/screenshot.py) reuses those cookies to
+    drive the ACTUAL authorization redirect and capture a genuine
+    authorization code — no manual login flow to script, since the
+    existing session already carries whatever the IdP needs to
+    auto-approve. That code is then exchanged at the token endpoint with a
+    DELIBERATELY WRONG code_verifier; if the exchange still succeeds,
+    PKCE isn't actually being enforced server-side — a live-confirmed
+    finding, not a static guess. Falls back to a no-op (with a clear
+    reason) when no session/playwright is available, same degrade pattern
+    as every other optional-dependency feature in this codebase.
 """
+import base64
+import hashlib
+import secrets as _secrets
 import time
 import urllib.parse
 try:
@@ -17,6 +31,12 @@ except ImportError:
     requests = None
 
 from modules import BaseModule
+
+try:
+    from core.screenshot import available as _playwright_available
+except Exception:
+    def _playwright_available():
+        return False
 
 
 class OAuthModule(BaseModule):
@@ -51,6 +71,10 @@ class OAuthModule(BaseModule):
 
             # Live redirect_uri validation probe — see module docstring.
             if self._test_redirect_uri_validation(ep, params, s):
+                found += 1
+
+            # Live PKCE verifier-enforcement probe — see module docstring.
+            if self._test_pkce_live(ep, params, s):
                 found += 1
 
             # Check for missing state parameter
@@ -240,3 +264,167 @@ class OAuthModule(BaseModule):
                 found += 1
 
         return found
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _generate_pkce_pair(self):
+        """RFC 7636 PKCE pair: code_verifier is 43-128 chars from
+        [A-Za-z0-9-._~]; code_challenge is base64url(SHA256(verifier)),
+        unpadded. base64.urlsafe already only emits [A-Za-z0-9-_], a
+        subset of the allowed charset, so no further filtering is needed."""
+        verifier = base64.urlsafe_b64encode(_secrets.token_bytes(64)).decode().rstrip('=')[:128]
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+        return verifier, challenge
+
+    def _discover_token_endpoint(self, s, origin):
+        """Try OIDC discovery first (authoritative when present), then
+        fall back to the handful of near-universal conventional paths."""
+        try:
+            resp = s.get(urllib.parse.urljoin(origin, "/.well-known/openid-configuration"), timeout=self.timeout)
+            data = resp.json()
+            if data.get("token_endpoint"):
+                return data["token_endpoint"]
+        except Exception:
+            pass
+        for path in ("/oauth/token", "/oauth2/token", "/token", "/auth/token", "/api/oauth/token"):
+            url = urllib.parse.urljoin(origin, path)
+            try:
+                # A HEAD/GET here just tells us whether *something* answers
+                # at this path (a real token endpoint usually rejects a
+                # bare GET with 400/405, not 404) — good enough to pick the
+                # most plausible candidate without guessing blindly.
+                resp = s.get(url, timeout=self.timeout, allow_redirects=False)
+                if resp.status_code != 404:
+                    return url
+            except Exception:
+                continue
+        return urllib.parse.urljoin(origin, "/oauth/token")
+
+    def _drive_browser_to_code(self, authorize_url, redirect_uri):
+        """
+        Drives a real headless-browser navigation to `authorize_url` (with
+        the scan's existing auth_cookies injected, so an IdP that
+        recognizes the session can auto-approve without a manual consent
+        click) and captures the 'code' query param from whichever request
+        the browser makes to redirect_uri. Returns the code, or None if
+        playwright isn't available, there's no session to drive it with,
+        or the flow never reached redirect_uri (e.g. a real manual consent
+        screen genuinely requiring a click — a known, honest limitation).
+        """
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            return None
+
+        parsed_redirect = urllib.parse.urlparse(redirect_uri)
+        redirect_origin_path = f"{parsed_redirect.scheme}://{parsed_redirect.netloc}{parsed_redirect.path}"
+        captured = {"code": None}
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
+                try:
+                    context = browser.new_context(ignore_https_errors=True)
+                    cookies = self.auth_cookies()
+                    if cookies:
+                        domain = urllib.parse.urlparse(self.base_url).netloc.split(":")[0]
+                        context.add_cookies([
+                            {"name": k, "value": v, "domain": domain, "path": "/"}
+                            for k, v in cookies.items()
+                        ])
+                    page = context.new_page()
+
+                    def on_request(request):
+                        if request.url.startswith(redirect_origin_path):
+                            qs = urllib.parse.parse_qs(urllib.parse.urlparse(request.url).query)
+                            if "code" in qs and not captured["code"]:
+                                captured["code"] = qs["code"][0]
+
+                    page.on("request", on_request)
+                    try:
+                        page.goto(authorize_url, timeout=12000, wait_until="domcontentloaded")
+                        page.wait_for_timeout(2000)
+                    except Exception:
+                        pass  # navigating INTO redirect_uri (often not a renderable page) failing is expected
+                    context.close()
+                finally:
+                    browser.close()
+        except Exception:
+            return None
+
+        return captured["code"]
+
+    def _test_pkce_live(self, ep, params, s):
+        """
+        Live PKCE-verifier-enforcement probe — see module docstring for
+        the full rationale. No-ops cleanly (returns 0) whenever a
+        prerequisite is missing: no session to drive the browser with, no
+        playwright installed, or the flow didn't yield a real code.
+        """
+        if not _playwright_available():
+            return 0
+        if not self.auth_cookies() and not self.auth_headers():
+            return 0  # nothing to auto-approve with — would need a real manual login
+
+        client_id = params.get("client_id", [""])[0]
+        redirect_uri = params.get("redirect_uri", [""])[0]
+        scope = params.get("scope", ["openid"])[0]
+        if not client_id or not redirect_uri:
+            return 0
+
+        verifier, challenge = self._generate_pkce_pair()
+        base = urllib.parse.urlparse(ep)
+        authorize_params = {
+            "client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
+            "scope": scope, "code_challenge": challenge, "code_challenge_method": "S256",
+            "state": _secrets.token_hex(8),
+        }
+        authorize_url = f"{base.scheme}://{base.netloc}{base.path}?{urllib.parse.urlencode(authorize_params)}"
+
+        code = self._drive_browser_to_code(authorize_url, redirect_uri)
+        if not code:
+            return 0
+
+        origin = f"{base.scheme}://{base.netloc}"
+        token_endpoint = self._discover_token_endpoint(s, origin)
+        wrong_verifier = _secrets.token_urlsafe(64)[:64]
+
+        try:
+            resp = s.post(token_endpoint, data={
+                "grant_type": "authorization_code", "code": code,
+                "redirect_uri": redirect_uri, "client_id": client_id,
+                "code_verifier": wrong_verifier,
+            }, timeout=self.timeout)
+        except Exception:
+            return 0
+
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        accepted = resp.status_code == 200 and isinstance(body, dict) and "access_token" in body
+
+        if not accepted:
+            return 0
+
+        self.db.add(
+            title="OAuth — PKCE Code Verifier Not Enforced",
+            severity="critical", url=token_endpoint, module=self.NAME,
+            description=(
+                "A real authorization code was obtained via a live-driven browser session "
+                "(reusing the scan's existing authenticated session) with a correctly-generated "
+                "PKCE code_challenge, then exchanged at the token endpoint using a DELIBERATELY "
+                "WRONG code_verifier — and the exchange SUCCEEDED. PKCE exists specifically to "
+                "prevent this: an attacker who intercepts the authorization code (open "
+                "redirect, a malicious app on the same device, a network capture) can exchange "
+                "it for an access token without ever knowing the original code_verifier."
+            ),
+            remediation="Verify code_verifier against the code_challenge captured at authorization time on every token exchange — reject the exchange unless SHA256(code_verifier) == code_challenge.",
+            cvss="9.1", confidence="CONFIRMED", confidence_score=97,
+            validation_steps=["real_authorization_code_captured_via_live_browser",
+                               "wrong_code_verifier_used", "token_endpoint_accepted_mismatched_verifier"],
+            evidence=[f"Authorize URL: {authorize_url}", f"Token endpoint: {token_endpoint}"],
+        )
+        self.ui.find("critical", "OAuth PKCE code_verifier not enforced", token_endpoint)
+        if body.get("access_token"):
+            self.capture_credential("bearer", body["access_token"], source=f"{self.NAME} (PKCE bypass)")
+        return 1

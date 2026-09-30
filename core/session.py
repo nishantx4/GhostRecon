@@ -27,6 +27,9 @@ from modules.broken_auth import BrokenAuthModule
 from modules.oauth      import OAuthModule
 from modules.idor       import IDORModule
 from modules.second_order import SecondOrderModule
+from modules.cloud_storage import CloudStorageModule
+from modules.saml import SAMLModule
+from modules.dom_xss import DOMXSSModule
 # Phase 4: Data & Input Validation
 from modules.params     import ParamModule
 from modules.js_analysis import JSModule
@@ -70,8 +73,10 @@ MODULE_MAP = {
     'jwt':       JWTModule,
     'broken_auth': BrokenAuthModule,
     'oauth':     OAuthModule,
+    'saml':      SAMLModule,
     'idor':      IDORModule,
     'second_order': SecondOrderModule,
+    'cloud':     CloudStorageModule,
     'params':    ParamModule,
     'js':        JSModule,
     'upload':    FileUploadModule,
@@ -80,6 +85,7 @@ MODULE_MAP = {
     'nosql':     NoSQLModule,
     'ssti':      SSTIModule,
     'xss':       XSSModule,
+    'dom_xss':   DOMXSSModule,
     'xxe':       XXEModule,
     'crlf':      CRLFModule,
     'ssrf':      SSRFModule,
@@ -111,8 +117,10 @@ MODULE_LABELS = {
     'jwt':        'JWT Attacks',
     'broken_auth': 'Broken Authentication',
     'oauth':      'OAuth Misconfiguration',
+    'saml':       'SAML/SSO Security',
     'idor':       'IDOR',
     'second_order': 'Second-Order / Stored Injection',
+    'cloud':      'Cloud Storage Exposure',
     'params':     'Parameter Tampering',
     'js':         'JS Analysis',
     'upload':     'File Upload',
@@ -121,6 +129,7 @@ MODULE_LABELS = {
     'nosql':      'NoSQL Injection',
     'ssti':       'Server-Side Template Injection',
     'xss':        'Cross-Site Scripting',
+    'dom_xss':    'DOM-Based XSS',
     'xxe':        'XXE',
     'crlf':       'CRLF Injection',
     'ssrf':       'SSRF',
@@ -140,6 +149,20 @@ MODULE_LABELS = {
     'nuclei':     'Nuclei Scanner',
     'report':     'Report Generation',
 }
+
+# ── Plugin/module SDK ─────────────────────────────────────────────────────
+# Auto-discover any third-party module dropped into modules/ that opts in
+# via a MODULE_ID class attribute (see core/module_registry.py) — never
+# touches/shadows the 36 built-in modules above, which stay exactly as
+# hand-registered. A plugin becomes selectable via --modules <id> and joins
+# the 'full' preset automatically the moment it's added to modules/.
+try:
+    from core.module_registry import discover_plugin_modules, discover_plugin_labels
+    _PLUGIN_MODULES = discover_plugin_modules(existing_ids=set(MODULE_MAP.keys()))
+    MODULE_MAP.update(_PLUGIN_MODULES)
+    MODULE_LABELS.update(discover_plugin_labels(_PLUGIN_MODULES))
+except Exception:
+    pass  # plugin discovery is best-effort — a broken plugin file must never block a scan
 
 # Scan presets — single source of truth shared by the CLI (--preset) and the
 # TUI's Quick/Standard/Full Profile buttons.
@@ -165,7 +188,7 @@ class ScanSession:
                  auth_headers_b=None, auth_cookies_b=None,
                  parallel_modules=True, module_workers=None,
                  fresh_recon=False, recon_cache_ttl=6 * 3600,
-                 diff_mode=False):
+                 diff_mode=False, sign_reports=False):
         self.target     = self._normalize_target(target)
         self.api_key    = api_key
         self.auth_headers = dict(auth_headers or {})
@@ -200,6 +223,8 @@ class ScanSession:
         self.fresh_recon = fresh_recon
         self.recon_cache_ttl = recon_cache_ttl
         self.diff_mode = diff_mode
+        self.sign_reports = sign_reports
+        self._last_risk_score = 0
         self.ui         = ui or UI()
         self.start_time = None
         self.event_callback = event_callback # For TUI updates
@@ -318,6 +343,17 @@ class ScanSession:
         recon_first = [m for m in ordered if m == 'recon']
         report_last = [m for m in ordered if m == 'report']
         rest        = [m for m in ordered if m not in ('recon', 'report')]
+        # Smarter scheduling: a flat concurrent batch still bottlenecks on
+        # its slowest member — if a module with a long, mostly-idle wait
+        # (OOB SSRF's ~15s interactsh poll, raw-socket smuggling's ~2.5s/
+        # probe sleeps, CVE enrichment's live NVD calls in headers.py) is
+        # submitted LAST among N=module_workers threads, its wait doesn't
+        # start overlapping with the others until everything ahead of it in
+        # the queue has already been dispatched. Submitting known-slow
+        # modules first means their idle time overlaps with the most other
+        # work, instead of tacking their wait onto the end of the batch.
+        _SLOW_FIRST = ('ssrf', 'smuggling', 'headers', 'oauth', 'websocket')
+        rest = sorted(rest, key=lambda m: 0 if m in _SLOW_FIRST else 1)
 
         for mod_name in recon_first:
             self._run_module(mod_name)
@@ -348,7 +384,19 @@ class ScanSession:
         json_path = self._save_results()
         if self.diff_mode:
             self._print_diff_summary(json_path)
+        self._record_history()
         self._emit("scan_completed", {"duration": time.time() - self.start_time, "findings": len(self.db.findings)})
+
+    def _record_history(self):
+        """Persist this scan + its findings to the local SQLite history
+        database (core/history_db.py) for long-term trend tracking, beyond
+        what diff mode's single-previous-scan comparison covers."""
+        try:
+            from core.history_db import record_scan
+            record_scan(self.target, self.db.findings, self.modules,
+                        getattr(self, '_last_risk_score', 0))
+        except Exception:
+            pass  # history is a nice-to-have — never let it break a scan's completion
 
     def _attempt_chain_verification(self):
         """
@@ -521,6 +569,7 @@ class ScanSession:
         weights = {'critical': 40, 'high': 20, 'medium': 8, 'low': 3, 'info': 0}
         raw = sum(weights.get(s, 0) * counts.get(s, 0) for s in weights)
         risk = min(100, raw)
+        self._last_risk_score = risk  # stashed for _record_history()
         grade = ('CRITICAL' if risk >= 80 else 'HIGH' if risk >= 50 else
                  'MODERATE' if risk >= 20 else 'LOW' if risk > 0 else 'CLEAN')
         self.ui.panel("Risk Posture", [
@@ -583,6 +632,19 @@ class ScanSession:
         with open(md_path, 'w', encoding='utf-8') as f:
             f.write(md)
         self.ui.ok(f"Report saved: {md_path}")
+
+        # Signed/verifiable reports (--sign-reports): hash + Ed25519-sign
+        # both output files so they can be verified untampered later —
+        # `.sig` sidecars written next to each.
+        if self.sign_reports:
+            from core.report_signing import sign_file, available as signing_available
+            if signing_available():
+                for path in (json_path, md_path):
+                    sig_path = sign_file(path)
+                    if sig_path:
+                        self.ui.ok(f"Signed: {sig_path}")
+            else:
+                self.ui.warn("--sign-reports requested but the 'cryptography' package is not installed.")
 
         # Commands runbook
         cmds = self.context.get('commands', [])

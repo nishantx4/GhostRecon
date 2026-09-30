@@ -8,10 +8,27 @@ that only becomes dangerous once it flows into a different read path. This
 module instead: (1) submits a uniquely-marked payload to a write sink (a
 discovered form or a JSON API create/update endpoint), (2) revisits a
 *different* read endpoint in a *separate* follow-up request, and (3) checks
-whether the marker survived unescaped there. A marker submitted in request
-#1 turning up alive and unescaped in the HTML of request #2 — fetched from
-a different URL — is direct proof of persistence a single-request scanner
-can never produce.
+whether the marker survived unescaped there.
+
+One submission per sink carries THREE independently-markered probes at
+once (XSS tag / SQL-breaking quote / SSTI math expression) rather than
+three separate round-trips — cutting the request budget back to what the
+original XSS-only version used, while covering three vulnerability classes
+from the same write:
+  - Stored XSS       — same unescaped-tag-survives check as before
+  - Stored SQLi       — a value that flows unsanitized into a LATER query
+                        elsewhere in the app (a DB error signature showing
+                        up at a read-back location, correlated to our own
+                        marker so an unrelated pre-existing error can't be
+                        misattributed)
+  - Stored SSTI       — a value later rendered through a template engine
+                        instead of just echoed as text (marker+math-result
+                        appearing adjacent proves evaluation, not just
+                        storage)
+
+A marker submitted in request #1 turning up — unescaped, errored, or
+evaluated — in the response of request #2, fetched from a different URL,
+is direct proof a single-request scanner can never produce.
 """
 import random
 import string
@@ -23,6 +40,7 @@ except ImportError:
     requests = None
 
 from modules import BaseModule
+from modules.sqli import ALL_ERROR_PATTERNS, DB_ERROR_MAP
 
 
 # Field-name hints for write sinks worth testing — user-generated-content
@@ -88,6 +106,26 @@ class SecondOrderModule(BaseModule):
         tag = ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
         return f"gr{tag}so"
 
+    def _build_combined_payload(self, base_marker):
+        """
+        One value carrying three independently-attributable probes:
+          - <b>{marker}x</b>        — XSS: survives unescaped, or doesn't
+          - {marker}s'--            — SQLi: breaks a naive string-concatenated
+                                       query if this value is later reused
+                                       unsanitized elsewhere
+          - {marker}t{{7*7}}        — SSTI: evaluates to {marker}t49 if this
+                                       value later flows through a template
+                                       engine instead of being echoed as text
+        Each sub-marker is distinct so a hit can be attributed to exactly
+        one class — three markers colliding by coincidence is effectively
+        impossible.
+        """
+        xss_marker = f"{base_marker}x"
+        sqli_marker = f"{base_marker}s"
+        ssti_marker = f"{base_marker}t"
+        payload = f"<b>{xss_marker}</b>{sqli_marker}'--{ssti_marker}{{{{7*7}}}}"
+        return payload, xss_marker, sqli_marker, ssti_marker
+
     def _collect_sinks(self):
         sinks = []
         for form in self.ctx.get("forms", []):
@@ -124,12 +162,7 @@ class SecondOrderModule(BaseModule):
 
     def _test_sink(self, sink, readback_targets):
         marker = self._marker()
-        # A benign-looking payload: plain marker text alone would only prove
-        # persistence, not exploitability. Wrapping it in a real tag proves
-        # UNESCAPED persistence (the tag survives verbatim) vs. merely
-        # stored-but-encoded text — the same distinction validate_reflection
-        # draws for in-band XSS, applied here across two separate requests.
-        payload = f'<b>{marker}</b>'
+        payload, xss_marker, sqli_marker, ssti_marker = self._build_combined_payload(marker)
 
         try:
             if sink["kind"] == "form":
@@ -173,16 +206,46 @@ class SecondOrderModule(BaseModule):
                 candidates.append((target, r.text))
             time.sleep(self.delay)
 
+        reported = False
         for location, body in candidates:
-            if payload in body:
-                self._report(sink, marker, location, unescaped=True)
-                return True
-            if marker in body:
-                self._report(sink, marker, location, unescaped=False)
-                return True
-        return False
+            # XSS: unescaped tag survives, or escaped-but-present.
+            if f"<b>{xss_marker}</b>" in body:
+                self._report_xss(sink, xss_marker, location, unescaped=True)
+                reported = True
+                break
+            if xss_marker in body:
+                self._report_xss(sink, xss_marker, location, unescaped=False)
+                reported = True
+                break
 
-    def _report(self, sink, marker, location, unescaped):
+        for location, body in candidates:
+            # SSTI: marker sitting directly next to the evaluated "49" —
+            # requiring adjacency (not just "49" appearing anywhere on the
+            # page) is what makes this attributable to OUR probe.
+            if f"{ssti_marker}49" in body:
+                self._report_ssti(sink, ssti_marker, location)
+                reported = True
+                break
+
+        for location, body in candidates:
+            # Stored SQLi: our own marker (astronomically unlikely to
+            # already exist on the page) appearing IN THE SAME RESPONSE as
+            # a recognizable DB error signature is strong correlation that
+            # THIS value, not some unrelated pre-existing bug, caused it.
+            if sqli_marker not in body:
+                continue
+            for pattern in ALL_ERROR_PATTERNS:
+                m = pattern.search(body)
+                if m:
+                    self._report_sqli(sink, sqli_marker, location, DB_ERROR_MAP.get(pattern.pattern, "Unknown"))
+                    reported = True
+                    break
+            if reported:
+                break
+
+        return reported
+
+    def _report_xss(self, sink, marker, location, unescaped):
         if unescaped:
             self.db.add(
                 title="Second-Order (Stored) XSS — Unescaped Persistence Confirmed",
@@ -212,8 +275,7 @@ class SecondOrderModule(BaseModule):
                     f"A marker submitted to {sink['url']} reappeared (HTML-escaped) at "
                     f"{location}. Persistence is confirmed; the payload itself was neutralized "
                     "here, but this write sink is worth deeper manual second-order testing "
-                    "(SQLi, template injection, header injection) given confirmed cross-endpoint "
-                    "persistence."
+                    "given confirmed cross-endpoint persistence."
                 ),
                 remediation=(
                     "No immediate action for XSS (input was escaped here) — but review this "
@@ -224,6 +286,60 @@ class SecondOrderModule(BaseModule):
                 evidence=[f"Submitted to: {sink['url']}", f"Found at: {location}", f"Marker: {marker}"],
             )
             self.ui.find("low", "Stored input persists (escaped)", location)
+
+    def _report_sqli(self, sink, marker, location, db_type):
+        self.db.add(
+            title=f"Second-Order (Stored) SQL Injection — {db_type} Error at Different Endpoint",
+            severity="high", url=location, module=self.NAME,
+            description=(
+                f"A value submitted to {sink['url']} (containing our marker '{marker}' plus a "
+                f"SQL-breaking quote) triggered a {db_type} error signature at a DIFFERENT "
+                f"endpoint ({location}), fetched in a separate follow-up request. This is "
+                "consistent with the stored value later flowing unsanitized into a SQL query "
+                "elsewhere in the application — a second-order SQL injection invisible to "
+                "single-request testing. The marker's presence alongside the error rules out "
+                "an unrelated pre-existing error being misattributed, but manual confirmation "
+                "(e.g. a time-based payload in the same field) is recommended before treating "
+                "this as fully exploitable."
+            ),
+            remediation=(
+                "Use parameterized queries/prepared statements for EVERY query this value can "
+                "reach, not just the one it was originally submitted through — second-order "
+                "SQLi means the vulnerable query is often in a different code path entirely "
+                "from the input handler."
+            ),
+            cvss="8.6", confidence="MEDIUM", confidence_score=65,
+            validation_steps=["payload_submitted", "separate_readback_request",
+                               "marker_present_alongside_db_error"],
+            evidence=[f"Submitted to: {sink['url']}", f"DB error observed at: {location}",
+                      f"Marker: {marker}", f"DB type: {db_type}"],
+        )
+        self.ui.find("high", f"Second-Order SQLi ({db_type})", location)
+
+    def _report_ssti(self, sink, marker, location):
+        self.db.add(
+            title="Second-Order (Stored) Server-Side Template Injection",
+            severity="critical", url=location, module=self.NAME,
+            description=(
+                f"A value submitted to {sink['url']} (marker '{marker}' followed by the "
+                "template expression {{7*7}}) came back at a DIFFERENT endpoint "
+                f"({location}) as '{marker}49' — the expression was EVALUATED (7*7=49), not "
+                "echoed as literal text. This proves the stored value is later rendered "
+                "through a template engine somewhere else in the application, a second-order "
+                "SSTI invisible to single-request testing. Escalate manually with an "
+                "engine-specific RCE payload once the templating engine is identified."
+            ),
+            remediation=(
+                "Never render stored user input through a template engine's evaluation path. "
+                "Treat all stored values as data, not template source, at every render location "
+                "— not only the one it was originally submitted through."
+            ),
+            cvss="9.4", confidence="HIGH", confidence_score=85,
+            validation_steps=["payload_submitted", "separate_readback_request",
+                               "marker_adjacent_to_evaluated_math_result"],
+            evidence=[f"Submitted to: {sink['url']}", f"Evaluated at: {location}", f"Marker+result: {marker}49"],
+        )
+        self.ui.find("critical", "Second-Order SSTI", location)
 
 
 # --- end SecondOrderModule ---

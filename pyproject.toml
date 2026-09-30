@@ -24,6 +24,9 @@ dependencies = [
 full = [
     "playwright>=1.40",
     "wfuzz>=3.1",
+    "grpcio>=1.60",
+    "grpcio-reflection>=1.60",
+    "protobuf>=4.25",
 ]
 
 [project.scripts]

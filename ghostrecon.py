@@ -79,6 +79,10 @@ Get a free NVIDIA NIM API key at: https://build.nvidia.com/
     scan_group.add_argument('--targets',           metavar='FILE',
                              help='File with one target per line — scan them all in sequence (forces headless mode). '
                                   'Lines starting with # are ignored.')
+    scan_group.add_argument('--distributed',       type=int, metavar='N', default=1,
+                             help='With --targets: run N target scans truly concurrently, each in its own worker '
+                                  'process (default: 1 = sequential). Each worker process is fully isolated — a '
+                                  'crashed/hung scan of one target cannot affect the others.')
     scan_group.add_argument('--api-key',           help='NVIDIA NIM API key for this session only (not saved)')
     scan_group.add_argument('--preset',            choices=['quick', 'standard', 'full'], default='standard', help='Scan profile preset')
     scan_group.add_argument('--modules',           help='Comma-separated modules to run (overrides preset)')
@@ -112,12 +116,25 @@ Get a free NVIDIA NIM API key at: https://build.nvidia.com/
                              help='How long (seconds) cached recon data for a target stays valid (default: 21600 = 6h)')
     scan_group.add_argument('--diff',              action='store_true',
                              help='Continuous/diff mode — compare this scan against the most recent previous scan of the same target and report only what changed (new/fixed findings)')
+    scan_group.add_argument('--sign-reports',      action='store_true',
+                             help='Hash + Ed25519-sign the JSON/Markdown report output (.sig sidecar files) so they can be verified untampered later — requires the cryptography package')
+    scan_group.add_argument('--verify-report',     metavar='PATH',
+                             help='Verify a previously-signed report file against its .sig sidecar and exit — no scan runs')
     scan_group.add_argument('--fail-on',           choices=['critical', 'high', 'medium', 'low'], default=None,
                              help='CI/CD gating — exit with a non-zero code if any finding at or above this severity is found')
     scan_group.add_argument('--profile',           help='Load a named scan profile saved with --save-profile (see ~/.ghostrecon/profiles.json)')
     scan_group.add_argument('--save-profile',      metavar='NAME',
                              help='Save this invocation\'s --header/--cookie/--modules/--threads/--timeout/--delay/--preset flags as a reusable named profile, then run normally')
     scan_group.add_argument('--list-profiles',     action='store_true', help='List saved scan profiles and exit')
+    scan_group.add_argument('--generate-cron',     metavar='PROFILE',
+                             help='Print ready-to-use cron/Task Scheduler snippets for continuous monitoring — running '
+                                  'the named --profile on a schedule with --diff mode — and exit. Save a profile first with --save-profile.')
+    scan_group.add_argument('--history',           nargs='?', const='__ALL__', metavar='TARGET', default=None,
+                             help='Show scan history/trend for TARGET (or every scanned target if omitted) and exit — no scan runs')
+    scan_group.add_argument('--mark-fp',           nargs=2, metavar=('TITLE', 'URL'),
+                             help='Mark a finding (exact title + URL, as printed/reported) as a false positive — '
+                                  'downweights matching findings (by a digit/UUID-normalized title+URL pattern) in future scans')
+    scan_group.add_argument('--list-fp-feedback',  action='store_true', help='List all recorded false-positive feedback and exit')
     scan_group.add_argument('--no-color',          action='store_true', help='Disable colored output (headless only)')
     scan_group.add_argument('--verbose', '-v',     action='store_true', help='Verbose output (headless only)')
     scan_group.add_argument('--interactive', '-i', action='store_true', help='Legacy interactive mode')
@@ -212,6 +229,126 @@ def handle_profile_commands(args, ui) -> bool:
     return False
 
 
+def handle_history_command(args, ui) -> bool:
+    """Handle --history. Returns True (always a pure read-only command that
+    exits without scanning when the flag is present)."""
+    if args.history is None:
+        return False
+
+    from core.history_db import get_scan_history, get_all_targets
+    from datetime import datetime
+
+    targets = get_all_targets() if args.history == '__ALL__' else [args.history]
+    if not targets:
+        ui.info("No scan history recorded yet — run a scan first.")
+        return True
+
+    for target in targets:
+        scans = get_scan_history(target)
+        if not scans:
+            ui.info(f"No history for '{target}'.")
+            continue
+        ui.section(f"Scan History — {target}")
+        rows = []
+        for s in scans:
+            ts = datetime.fromtimestamp(s['timestamp']).strftime('%Y-%m-%d %H:%M')
+            rows.append([ts, str(s['finding_count']), f"{s['risk_score']}/100",
+                        str(s['critical']), str(s['high']), str(s['medium']), str(s['low'])])
+        ui.table(["Date", "Findings", "Risk", "Crit", "High", "Med", "Low"], rows)
+        if len(scans) >= 2:
+            delta = scans[0]['risk_score'] - scans[-1]['risk_score']
+            trend = "improving" if delta < 0 else "worsening" if delta > 0 else "stable"
+            ui.info(f"Risk trend over {len(scans)} scan(s): {trend} ({delta:+d})")
+        ui.blank()
+    return True
+
+
+def handle_fp_feedback_commands(args, ui) -> bool:
+    """Handle --mark-fp and --list-fp-feedback. Returns True if a pure
+    management command was handled (caller should exit without scanning)."""
+    if args.mark_fp:
+        from core.fp_feedback import mark_false_positive
+        title, url = args.mark_fp
+        sig = mark_false_positive(title, url)
+        ui.ok(f"Marked as false positive: \"{title}\" @ {url}")
+        ui.info(f"Signature: {sig}")
+        ui.info("Matching findings (digit/UUID-normalized title+URL) will have reduced confidence in future scans.")
+        return True
+
+    if args.list_fp_feedback:
+        from core.fp_feedback import list_feedback
+        feedback = list_feedback()
+        if not feedback:
+            ui.info("No false-positive feedback recorded yet. Use --mark-fp \"TITLE\" \"URL\" after reviewing a report.")
+        else:
+            ui.section("False-Positive Feedback")
+            for sig, entry in feedback.items():
+                ui.bullet(f"[{entry.get('count', 1)}x] {entry.get('title', sig)}  —  {entry.get('url_example', '')}")
+        return True
+
+    return False
+
+
+def handle_generate_cron_command(args, ui) -> bool:
+    """
+    Continuous monitoring workflow (--generate-cron PROFILE): ties named
+    profiles (--save-profile/--profile) + diff mode (--diff) together into
+    a ready-to-paste scheduled-task snippet, instead of each piece being
+    independently usable but never wired into one documented workflow.
+    """
+    if not args.generate_cron:
+        return False
+
+    from core.profiles import get_profile
+    profile_name = args.generate_cron
+    prof = get_profile(profile_name)
+    if prof is None:
+        ui.error(f"No saved profile named '{profile_name}'. Save one first with: "
+                  f"python ghostrecon.py -t <target> ... --save-profile {profile_name}")
+        return True
+
+    python_exe = sys.executable
+    script_path = os.path.abspath(__file__)
+
+    ui.section(f"Continuous Monitoring — Profile '{profile_name}'")
+    ui.info("Combines named profiles + --diff mode: each scheduled run only reports what's "
+            "NEW or FIXED since the last scan of that target, instead of the full finding set every time.")
+    ui.info(f"Profile '{profile_name}' saves: {prof}")
+    ui.blank()
+
+    ui.subsection("Cron (Linux/macOS) — daily at 03:00")
+    ui.cmd(f'0 3 * * * {python_exe} "{script_path}" -t <target> --profile {profile_name} '
+           f'--diff --no-tui >> ~/ghostrecon_cron.log 2>&1')
+    ui.blank()
+
+    ui.subsection("Windows Task Scheduler (run from an elevated PowerShell/cmd)")
+    ui.cmd(f'schtasks /Create /SC DAILY /ST 03:00 /TN "GhostRecon-{profile_name}" '
+           f'/TR "\\"{python_exe}\\" \\"{script_path}\\" -t <target> --profile {profile_name} --diff --no-tui"')
+    ui.blank()
+
+    ui.subsection("systemd timer (Linux — /etc/systemd/system/ghostrecon-{}.timer)".format(profile_name))
+    ui.raw(f"    [Unit]\n    Description=GhostRecon scheduled scan ({profile_name})\n\n"
+           f"    [Timer]\n    OnCalendar=daily\n    Persistent=true\n\n    [Install]\n    WantedBy=timers.target")
+    ui.blank()
+
+    ui.info("Replace <target> with the actual domain — a profile saves flags "
+            "(headers/modules/threads/...), not the target itself, so one profile can be "
+            "reused across a whole scope list with --targets too.")
+    return True
+
+
+def handle_verify_report_command(args, ui) -> bool:
+    if not args.verify_report:
+        return False
+    from core.report_signing import verify_file
+    result = verify_file(args.verify_report)
+    if result["valid"]:
+        ui.ok(f"VALID — {result['reason']}")
+    else:
+        ui.error(f"INVALID — {result['reason']}")
+    return True
+
+
 def get_preset_modules(preset: str):
     from core.session import get_preset_modules as _get_preset_modules
     return _get_preset_modules(preset)
@@ -279,6 +416,7 @@ def run_headless(args, ui, api_key):
         fresh_recon=args.fresh_recon,
         recon_cache_ttl=args.recon_cache_ttl,
         diff_mode=args.diff,
+        sign_reports=args.sign_reports,
     )
 
     try:
@@ -309,13 +447,45 @@ def check_severity_gate(args, session, ui) -> bool:
     return False
 
 
+def _distributed_scan_worker(target_args) -> dict:
+    """
+    Distributed scanning worker — runs inside its OWN OS process (see
+    --distributed), so a crashed/hung scan of one target can't affect any
+    other. Everything it needs must be picklable to cross the process
+    boundary: `target_args` is a plain argparse.Namespace (simple
+    strings/ints/lists — picklable), but a UI instance (holds a
+    threading.Lock) and a ScanSession can't cross that boundary, so both
+    are constructed fresh HERE rather than received from the parent. The
+    return value is a small, picklable summary dict instead of the full
+    ScanSession object.
+    """
+    worker_ui = UI(no_color=target_args.no_color)
+    api_key = (target_args.api_key or "").strip() or config.get_api_key()
+    try:
+        session = run_headless(target_args, worker_ui, api_key)
+    except Exception as e:
+        return {"target": target_args.target, "error": str(e), "gate_failed": False, "finding_count": 0}
+
+    gate_failed = check_severity_gate(target_args, session, worker_ui) if session else False
+    return {
+        "target": target_args.target,
+        "finding_count": len(session.db.findings) if session else 0,
+        "gate_failed": gate_failed,
+        "error": None,
+    }
+
+
 def run_multi_target(args, ui, api_key) -> bool:
     """
     Multi-target / scope-list scanning (--targets FILE): run the same scan
-    configuration against every target in the file, in sequence. Always
-    headless — a TUI showing N independent scans at once doesn't make
-    sense, and CI/scope-list usage is headless by nature anyway. Returns
-    True if the combined --fail-on gate across ALL targets was tripped.
+    configuration against every target in the file. Always headless — a
+    TUI showing N independent scans at once doesn't make sense, and
+    CI/scope-list usage is headless by nature anyway. With --distributed N
+    (N>1), up to N target scans run truly concurrently in separate worker
+    processes (see _distributed_scan_worker) instead of one target fully
+    finishing before the next starts — real parallelism across full scans,
+    not just within one. Returns True if the combined --fail-on gate
+    across ALL targets was tripped.
     """
     try:
         with open(args.targets, 'r', encoding='utf-8') as f:
@@ -332,19 +502,46 @@ def run_multi_target(args, ui, api_key) -> bool:
     ui.info(f"Multi-target scan: {len(targets)} target(s) from {args.targets}")
     ui.blank()
 
-    gate_failed = False
-    for i, target in enumerate(targets, 1):
-        ui.section(f"Target {i}/{len(targets)}: {target}")
+    per_target_args = []
+    for target in targets:
         target_args = argparse.Namespace(**vars(args))
         target_args.target = target
         target_args.interactive = False
-        try:
-            session = run_headless(target_args, ui, api_key)
-        except Exception as e:
-            ui.error(f"Scan of '{target}' failed: {e}")
-            continue
-        if check_severity_gate(target_args, session, ui):
-            gate_failed = True
+        per_target_args.append(target_args)
+
+    gate_failed = False
+
+    if args.distributed and args.distributed > 1 and len(targets) > 1:
+        import concurrent.futures
+        workers = min(args.distributed, len(targets))
+        ui.info(f"Distributed mode: {workers} worker process(es) running concurrently — "
+                f"per-target progress below may interleave.")
+        ui.blank()
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_distributed_scan_worker, ta): ta.target for ta in per_target_args}
+            for future in concurrent.futures.as_completed(futures):
+                target = futures[future]
+                try:
+                    result = future.result()
+                except Exception as e:
+                    ui.error(f"Worker process for '{target}' crashed: {e}")
+                    continue
+                if result.get("error"):
+                    ui.error(f"Scan of '{target}' failed: {result['error']}")
+                    continue
+                ui.ok(f"[{target}] complete — {result['finding_count']} finding(s)")
+                if result.get("gate_failed"):
+                    gate_failed = True
+    else:
+        for i, target_args in enumerate(per_target_args, 1):
+            ui.section(f"Target {i}/{len(targets)}: {target_args.target}")
+            try:
+                session = run_headless(target_args, ui, api_key)
+            except Exception as e:
+                ui.error(f"Scan of '{target_args.target}' failed: {e}")
+                continue
+            if check_severity_gate(target_args, session, ui):
+                gate_failed = True
 
     return gate_failed
 
@@ -354,6 +551,18 @@ def main():
 
     # Handle scan-profile management first (no scan needed for --list-profiles)
     if handle_profile_commands(args, ui):
+        return
+
+    if handle_history_command(args, ui):
+        return
+
+    if handle_fp_feedback_commands(args, ui):
+        return
+
+    if handle_verify_report_command(args, ui):
+        return
+
+    if handle_generate_cron_command(args, ui):
         return
 
     # Handle API management commands first (no scan needed)
@@ -396,6 +605,7 @@ def main():
                 "module_workers": args.module_workers,
                 "fresh_recon": args.fresh_recon,
                 "recon_cache_ttl": args.recon_cache_ttl,
+                "sign_reports": args.sign_reports,
             }
 
             app = GhostReconApp(config=tui_config)

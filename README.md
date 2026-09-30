@@ -26,7 +26,7 @@
 
 ## 🤔 What is GhostRecon?
 
-GhostRecon v4.0 is a next-generation bug bounty and reconnaissance framework that marries traditional security tooling with an AI verification engine and a multi-stage statistical validator built to eliminate false positives. It detects **36 classes of vulnerabilities**, discovers and tests **pure JSON/XML REST APIs** (not just crawlable HTML sites), and can **propagate a live session across the whole scan** — so an auth-bypass found in one module is automatically reused by every module that runs after it, reaching authenticated-only endpoints that a stateless scanner would never see.
+GhostRecon v4.0 is a next-generation bug bounty and reconnaissance framework that marries traditional security tooling with an AI verification engine and a multi-stage statistical validator built to eliminate false positives. It detects **39 classes of vulnerabilities**, discovers and tests **pure JSON/XML REST APIs** (not just crawlable HTML sites), and can **propagate a live session across the whole scan** — so an auth-bypass found in one module is automatically reused by every module that runs after it, reaching authenticated-only endpoints that a stateless scanner would never see.
 
 Think of it as your personal ghost that haunts a target, validates findings to eliminate noise, and reports back everything it finds in real time. 👻
 
@@ -55,6 +55,20 @@ Think of it as your personal ghost that haunts a target, validates findings to e
 | 🚦 **CI/CD severity gating** | `--fail-on critical` exits non-zero when a finding at/above that severity is found — drop it straight into a pipeline step. |
 | 📋 **Named scan profiles** | `--save-profile NAME` / `--profile NAME` save and reuse a `--header`/`--modules`/`--threads`/... combo instead of retyping flags every time. |
 | 🐳 **Docker image** | A `Dockerfile` for consistent, reproducible external-tool behavior across machines/CI runners. |
+| 🌐 **Real browser DOM XSS** | A real headless-browser (`playwright`) module injects into `location.hash`/`location.search` and observes actual client-side execution — a class of bugs invisible to every response-based check. |
+| 🔐 **Live OAuth PKCE testing** | When the scan already has a session, a real browser drives the authorization redirect to capture a genuine code, then exchanges it with a deliberately wrong `code_verifier` — a live-confirmed PKCE bypass, not a static guess. |
+| 🪪 **SAML/SSO security** | New module: signature/`NotOnOrAfter`/signature-wrapping static checks, plus live assertion-replay and signature-stripping tests against any real `SAMLResponse` observed during recon. |
+| ☁️ **Cloud storage exposure** | New module: guesses plausible S3/GCS/Azure Blob bucket names from the target domain and detects publicly-listable buckets/containers. |
+| 🧬 **Second-order SQLi/SSTI** | The stored-injection module now also detects second-order SQL injection (DB error at a different endpoint) and SSTI (template expression evaluated elsewhere), not just stored XSS. |
+| 📡 **Real gRPC reflection fuzzing** | With optional `grpcio`, connects over native gRPC, enumerates every service/method via Server Reflection with zero prior `.proto` knowledge, and dynamically invokes each method — not just detecting reflection is enabled. |
+| 🗄️ **Persistent scan history** | Every scan is recorded to a local SQLite database (`--history [target]`) for real trend tracking across many scans, beyond diff mode's single-previous-scan comparison. |
+| 🧠 **False-positive feedback** | `--mark-fp "TITLE" "URL"` teaches the scanner — matching findings (by a digit/UUID-normalized signature) are downweighted in every future scan. |
+| 🧩 **Plugin/module SDK** | Drop a `BaseModule` subclass with a `MODULE_ID` attribute into `modules/` and it's auto-discovered — no `core/session.py` edit needed. |
+| 🖥️ **Distributed scanning** | `--targets file.txt --distributed N` runs N target scans truly concurrently, each in its own isolated worker process. |
+| ✍️ **Signed reports** | `--sign-reports` hashes + Ed25519-signs the JSON/Markdown output; `--verify-report` checks a report hasn't been tampered with since. |
+| ⏱️ **Continuous monitoring workflow** | `--generate-cron PROFILE` prints ready-to-paste cron/Task Scheduler/systemd-timer snippets tying named profiles + diff mode together. |
+| 🎯 **Smarter module scheduling** | Known-slow modules (OOB SSRF, raw-socket smuggling, CVE enrichment) are submitted to the concurrent pool first, so their idle wait overlaps with the most other work. |
+| 🩺 **Precise CVE matching** | CVE enrichment now parses NVD's structured CPE version-range configurations (not just free-text version matching), cutting false CVE matches significantly. |
 
 ---
 
@@ -62,8 +76,8 @@ Think of it as your personal ghost that haunts a target, validates findings to e
 
 | Feature | Description |
 |---|---|
-| 🎨 **Gorgeous Textual TUI** | Interactive 3-panel dashboard with a live module checklist (all 36 modules, driven by Quick/Standard/Full presets), live log streaming, and AI activity feed. |
-| 🛡️ **36 Scan Modules** | SQLi, NoSQL Injection, XSS, XXE, SSTI, LFI/Path Traversal, Command Injection, Prototype Pollution, Deserialization, IDOR, Second-Order/Stored Injection, JWT attacks, Broken Auth, OAuth, Mass Assignment, GraphQL, HTTP Smuggling, Cache Poisoning, Host Header Injection, and more. |
+| 🎨 **Gorgeous Textual TUI** | Interactive 3-panel dashboard with a live module checklist (all 39 modules, driven by Quick/Standard/Full presets), live log streaming, and AI activity feed. |
+| 🛡️ **39 Scan Modules** | SQLi, NoSQL Injection, XSS, DOM-Based XSS, XXE, SSTI, LFI/Path Traversal, Command Injection, Prototype Pollution, Deserialization, IDOR, Second-Order/Stored Injection (XSS+SQLi+SSTI), JWT attacks, Broken Auth, OAuth, SAML/SSO, Mass Assignment, GraphQL, gRPC, HTTP Smuggling, Cache Poisoning, Host Header Injection, Cloud Storage Exposure, and more. |
 | 🌐 **OpenAPI/Swagger-aware** | Auto-discovers and parses `/openapi.json`, `/swagger.json`, etc. Every injection module can then test real JSON body properties, XML bodies, and URL path parameters — not just HTML forms and query strings. This is what lets GhostRecon find bugs on pure REST APIs that have zero crawlable HTML. |
 | 🔑 **Live credential propagation** | When any module discovers a working credential — an auth-bypass SQLi that returns a real session token, a forged JWT the server accepts — it's captured automatically and reused by every module that runs afterward. Combine with `--header`/`--cookie` to seed your own session and scan authenticated areas end to end. |
 | 🧠 **Multi-stage Validator engine** | Differential (true/false/control) testing, Z-score statistical timing analysis, JSON-shape-aware structural diffing, DOM-context-aware reflection analysis, and AI semantic verification — all reusable by any module, not duplicated ad hoc per module. |
@@ -86,8 +100,11 @@ cd ghostrecon
 # 2. Install dependencies
 pip install -r requirements.txt
 
-# 2b. (Optional) Visual evidence — screenshots for confirmed XSS/clickjacking
+# 2b. (Optional) Visual evidence, DOM-based XSS, and live OAuth PKCE testing
 pip install playwright && playwright install chromium
+
+# 2c. (Optional) Real gRPC reflection enumeration + fuzzing
+pip install grpcio grpcio-reflection protobuf
 
 # 3. (Optional) Set your free NVIDIA NIM API key
 python ghostrecon.py --set-api nvapi-xxxx
@@ -139,7 +156,7 @@ python ghostrecon.py -t example.com --preset quick
 # Standard profile (the sensible default set — recon, sqli, xss, ssrf, lfi, idor, ...)
 python ghostrecon.py -t example.com --preset standard
 
-# Full profile (all 36 modules — thorough and loud)
+# Full profile (all 39 modules — thorough and loud)
 python ghostrecon.py -t example.com --preset full
 ```
 
@@ -167,6 +184,9 @@ If a module discovers a *working* credential mid-scan (e.g. an auth-bypass SQLi 
 ```bash
 # One target per line in targets.txt — scans them all in sequence
 python ghostrecon.py --targets targets.txt --no-tui
+
+# Distributed: run 4 target scans truly concurrently, each its own worker process
+python ghostrecon.py --targets targets.txt --distributed 4 --no-tui
 ```
 
 ### Continuous / Diff Mode
@@ -188,6 +208,31 @@ python ghostrecon.py -t example.com --header "Authorization: Bearer abc" --modul
 
 python ghostrecon.py -t staging.example.com --profile mycorp
 python ghostrecon.py --list-profiles
+
+# Continuous monitoring: ready-to-paste cron/Task Scheduler/systemd-timer snippets
+# that run this profile on a schedule with --diff mode
+python ghostrecon.py --generate-cron mycorp
+```
+
+### Scan History & False-Positive Feedback
+```bash
+# Every scan is recorded locally (SQLite) — see the risk trend over time
+python ghostrecon.py --history example.com
+python ghostrecon.py --history          # every target ever scanned
+
+# Teach the scanner: matching findings (by a digit/UUID-normalized signature)
+# get downweighted in every future scan
+python ghostrecon.py --mark-fp "Insecure Direct Object Reference (IDOR)" "https://example.com/api/user/104"
+python ghostrecon.py --list-fp-feedback
+```
+
+### Signed / Verifiable Reports
+```bash
+# Hash + Ed25519-sign the JSON/Markdown report output (.sig sidecar files)
+python ghostrecon.py -t example.com --sign-reports
+
+# Verify a report hasn't been tampered with since it was signed
+python ghostrecon.py --verify-report ./ghostrecon_output/ghostrecon_example.com_*.json
 ```
 
 ### Legacy Headless & Output Flags

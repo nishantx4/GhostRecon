@@ -275,7 +275,168 @@ class GraphQLModule(BaseModule):
                 found = True
             time.sleep(self.delay)
 
+        # Real reflection-based enumeration + fuzzing (optional grpcio +
+        # grpcio-reflection + protobuf dependency) — see
+        # _try_grpc_reflection_fuzz's docstring for what this adds beyond
+        # the HTTP-level awareness checks above.
+        if self._try_grpc_reflection_fuzz():
+            found = True
+
         return found
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _try_grpc_reflection_fuzz(self):
+        """
+        Real gRPC reflection-based service/method enumeration AND fuzzing —
+        not just detecting that reflection exists (the HTTP-level check
+        above), but actually using it the way an attacker would: connect
+        over native gRPC (HTTP/2), ask Server Reflection to list every
+        service with zero prior .proto knowledge, fetch each one's real
+        FileDescriptorProto, dynamically build live Python message classes
+        from it (google.protobuf's DescriptorPool + MessageFactory — no
+        generated stub needed), and invoke each discovered method with a
+        generic empty/default request.
+
+        Requires the optional grpcio + grpcio-reflection + protobuf
+        dependencies — degrades to a no-op when they're not installed, same
+        pattern as every other optional-dependency feature here. This only
+        ever succeeds against a target that exposes native gRPC directly
+        reachable from outside; a target that's gRPC-Web-only behind an
+        Envoy-style proxy to an unreachable internal backend is a genuine,
+        honest limitation, not a bug — the HTTP-level checks above still
+        cover that case as best they can from the outside.
+        """
+        try:
+            import grpc
+            from grpc_reflection.v1alpha import reflection_pb2, reflection_pb2_grpc
+            from google.protobuf import descriptor_pb2, descriptor_pool as _dp_module, message_factory
+        except ImportError:
+            return False
+
+        host = urllib.parse.urlparse(self.base_url).netloc.split(':')[0]
+        # gRPC has no equivalent of an HTTP redirect to tell us the real
+        # port — try TLS on the conventional ports first, then plaintext.
+        candidates = [(f"{host}:443", True), (f"{host}:50051", False),
+                      (f"{host}:8080", False), (f"{host}:9090", False)]
+
+        found = False
+        for target, use_tls in candidates:
+            if self._probe_grpc_target(target, use_tls, grpc, reflection_pb2, reflection_pb2_grpc,
+                                        descriptor_pb2, _dp_module, message_factory):
+                found = True
+                break  # one live, enumerable target is enough — stop probing further ports
+        return found
+
+    def _probe_grpc_target(self, target, use_tls, grpc, reflection_pb2, reflection_pb2_grpc,
+                            descriptor_pb2, dp_module, message_factory):
+        try:
+            if use_tls:
+                channel = grpc.secure_channel(target, grpc.ssl_channel_credentials())
+            else:
+                channel = grpc.insecure_channel(target)
+            grpc.channel_ready_future(channel).result(timeout=min(6, self.timeout))
+        except Exception:
+            return False
+
+        try:
+            stub = reflection_pb2_grpc.ServerReflectionStub(channel)
+            responses = stub.ServerReflectionInfo(
+                iter([reflection_pb2.ServerReflectionRequest(list_services="")]), timeout=self.timeout)
+            service_names = [svc.name for resp in responses for svc in resp.list_services_response.service]
+        except Exception:
+            return False
+
+        if not service_names:
+            return False
+
+        self.db.add(
+            title="gRPC Server Reflection — Live Service Enumeration Succeeded",
+            severity="high", url=f"grpc://{target}", module=self.NAME,
+            description=(
+                f"Connected directly to {target} over native gRPC and enumerated "
+                f"{len(service_names)} service(s) via Server Reflection with zero prior "
+                f"knowledge of any .proto definitions: "
+                f"{', '.join(service_names[:10])}{'…' if len(service_names) > 10 else ''}. "
+                "This is the full attack surface (every service/method/message shape) "
+                "exposed with no authentication required just to enumerate it."
+            ),
+            remediation="Disable gRPC Server Reflection in production deployments.",
+            cvss="7.5", confidence="CONFIRMED", confidence_score=98,
+            validation_steps=["native_grpc_channel_connected", "reflection_list_services_succeeded"],
+            evidence=[f"Target: {target}", f"Services: {service_names[:20]}"],
+        )
+        self.ui.find("high", f"gRPC reflection — {len(service_names)} service(s) enumerated live", f"grpc://{target}")
+
+        self._fuzz_grpc_services(target, channel, stub, service_names, reflection_pb2,
+                                  descriptor_pb2, dp_module, message_factory, grpc)
+        return True
+
+    def _fuzz_grpc_services(self, target, channel, stub, service_names, reflection_pb2,
+                             descriptor_pb2, dp_module, message_factory, grpc):
+        """For each non-reflection service discovered above: fetch its real
+        FileDescriptorProto, register it in a fresh DescriptorPool, build a
+        default/empty request message per method via MessageFactory (no
+        generated stub — the whole point), and invoke it as a generic
+        unary-unary call. A method that accepts a fully empty request with
+        no auth at all is reported at INFO (not automatically a bug — a lot
+        of RPCs are legitimately open — but worth a human's attention)."""
+        pool = dp_module.DescriptorPool()
+        tested = 0
+        for svc_name in service_names:
+            if "reflection" in svc_name.lower() or tested >= 5:
+                continue
+            try:
+                file_responses = stub.ServerReflectionInfo(
+                    iter([reflection_pb2.ServerReflectionRequest(file_containing_symbol=svc_name)]),
+                    timeout=self.timeout)
+                for fresp in file_responses:
+                    for fd_bytes in fresp.file_descriptor_response.file_descriptor_proto:
+                        fdp = descriptor_pb2.FileDescriptorProto()
+                        fdp.ParseFromString(fd_bytes)
+                        try:
+                            pool.Add(fdp)
+                        except Exception:
+                            pass  # already added, or a dependency-ordering hiccup — best-effort
+            except Exception:
+                continue
+
+            try:
+                svc_desc = pool.FindServiceByName(svc_name)
+            except Exception:
+                continue
+
+            for method in svc_desc.methods:
+                tested += 1
+                try:
+                    request_cls = message_factory.GetMessageClass(method.input_type)
+                    response_cls = message_factory.GetMessageClass(method.output_type)
+                    method_path = f"/{svc_name}/{method.name}"
+                    call = channel.unary_unary(
+                        method_path,
+                        request_serializer=lambda msg: msg.SerializeToString(),
+                        response_deserializer=response_cls.FromString,
+                    )
+                    call(request_cls(), timeout=self.timeout)  # zero-valued default — generic, harmless probe
+                except grpc.RpcError:
+                    continue  # an auth/validation rejection is the normal, healthy outcome
+                except Exception:
+                    continue
+
+                self.db.add(
+                    title=f"gRPC Method Reachable Unauthenticated: {method_path}",
+                    severity="info", url=f"grpc://{target}{method_path}", module=self.NAME,
+                    description=(
+                        f"{method_path} (discovered purely via reflection — never referenced in "
+                        "any public API docs) accepted a fully empty/default request with no "
+                        "authentication and returned a response. Worth manual review for "
+                        "business-logic impact."
+                    ),
+                    remediation="Confirm this method is intended to be reachable without authentication server-side; add authorization checks if not.",
+                    cvss="0.0", confidence="CONFIRMED", confidence_score=80,
+                    validation_steps=["method_discovered_via_reflection", "empty_request_invoked_successfully"],
+                )
+                self.ui.find("info", f"gRPC method reachable — {method_path}", f"grpc://{target}{method_path}")
+                time.sleep(self.delay)
 
 
 # ─── HTTP Smuggling Module ─────────────────────────────────────────────────────

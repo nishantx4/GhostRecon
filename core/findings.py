@@ -32,10 +32,39 @@ class FindingsDB:
         if conf not in ('CONFIRMED', 'HIGH', 'MEDIUM', 'LOW'):
             conf = 'MEDIUM'
 
+        # ── False-positive feedback loop ──────────────────────────────────
+        # If a person previously marked a matching finding (same
+        # title/url-shape signature — see core/fp_feedback.py) as a false
+        # positive, downweight it here rather than silently suppressing it
+        # outright: a human should still SEE it was flagged before and can
+        # override, but it shouldn't compete for attention at its original
+        # confidence. Never raises — a missing/corrupt feedback file must
+        # never affect whether a finding gets recorded.
+        score = max(0, min(100, confidence_score))
+        fp_note = None
+        try:
+            from core.fp_feedback import confidence_penalty
+            penalty = confidence_penalty(title, url)
+            if penalty:
+                score = max(1, score - penalty)
+                fp_note = f"Matches a pattern marked as a false positive in a previous scan (confidence reduced by {penalty})."
+                if conf == 'CONFIRMED' and score < 95:
+                    conf = 'HIGH'
+                if conf == 'HIGH' and score < 75:
+                    conf = 'MEDIUM'
+                if conf == 'MEDIUM' and score < 50:
+                    conf = 'LOW'
+        except Exception:
+            pass
+
         with self._lock:
             if key in self._seen:
                 return False
             self._seen.add(key)
+
+            ev = list(evidence or [])
+            if fp_note:
+                ev.append(fp_note)
 
             finding = {
                 'id':               len(self.findings) + 1,
@@ -46,10 +75,10 @@ class FindingsDB:
                 'description':      description,
                 'remediation':      remediation,
                 'cvss':             cvss,
-                'evidence':         evidence or [],
+                'evidence':         ev,
                 'references':       references or [],
                 'confidence':       conf,
-                'confidence_score': max(0, min(100, confidence_score)),
+                'confidence_score': score,
                 'validation_steps': validation_steps or [],
                 'external_tool':    external_tool,
                 'timestamp':        datetime.now().isoformat(),

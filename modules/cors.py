@@ -114,5 +114,65 @@ class CORSModule(BaseModule):
             except Exception:
                 continue
 
+        self._test_preflight(s)
+
+    def _test_preflight(self, s):
+        """
+        Everything above is a simple cross-origin GET — real damage from a
+        loose CORS policy usually needs a STATE-CHANGING method (POST/PUT/
+        DELETE) with a custom header (e.g. Content-Type: application/json),
+        which the browser only allows after a successful preflight OPTIONS
+        exchange. A server can easily be loose on simple GETs (the test
+        above) while its preflight handling is stricter, or vice versa —
+        testing only one gives an incomplete picture of what's actually
+        exploitable.
+        """
+        origin = f"https://evil.{self.target}"
+        try:
+            resp = s.options(
+                self.base_url, timeout=self.timeout,
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type,authorization",
+                },
+            )
+        except Exception:
+            return
+
+        acao = resp.headers.get("Access-Control-Allow-Origin", "")
+        acam = resp.headers.get("Access-Control-Allow-Methods", "")
+        acah = resp.headers.get("Access-Control-Allow-Headers", "")
+        acac = resp.headers.get("Access-Control-Allow-Credentials", "").lower() == "true"
+
+        origin_allowed = acao == origin or acao == "*"
+        method_allowed = "POST" in acam.upper() or acam.strip() == "*"
+        if not (origin_allowed and method_allowed):
+            return
+
+        creds_note = " AND permits credentials" if acac else " (credentials not permitted here, so impact is limited to non-credentialed data)"
+        self.db.add(
+            title="CORS — Preflight Allows Cross-Origin State-Changing Requests",
+            severity="high" if acac else "medium", url=self.base_url, module=self.NAME,
+            description=(
+                f"An OPTIONS preflight from an attacker-controlled origin ('{origin}') requesting "
+                f"POST + custom headers was APPROVED (Access-Control-Allow-Origin: {acao}, "
+                f"Access-Control-Allow-Methods: {acam or '(unset, but POST implicitly allowed)'})"
+                f"{creds_note}. This means a malicious page can issue real state-changing "
+                "cross-origin requests (not just read-only GETs) against this endpoint."
+            ),
+            remediation=(
+                "Restrict Access-Control-Allow-Origin to an explicit allow-list for any endpoint "
+                "that accepts state-changing methods, and never combine a wildcard/reflected "
+                "origin with Access-Control-Allow-Credentials: true."
+            ),
+            cvss="8.1" if acac else "6.1",
+            confidence="HIGH", confidence_score=80,
+            validation_steps=["preflight_origin_allowed", "preflight_method_allowed"],
+            evidence=[f"Origin: {origin}", f"ACAO: {acao}", f"ACAM: {acam}", f"ACAH: {acah}",
+                      f"Credentials allowed: {acac}"],
+        )
+        self.ui.find("high" if acac else "medium", "CORS preflight allows state-changing cross-origin requests", self.base_url)
+
 
 # ─── SSRF Module ───────────────────────────────────────────────────────────────

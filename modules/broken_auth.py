@@ -2,12 +2,16 @@
 BrokenAuthModule — GhostRecon module.
 Checks for session management flaws and authentication weaknesses.
 """
+import time
+
 try:
     import requests
 except ImportError:
     requests = None
 
 from modules import BaseModule
+
+SESSION_COOKIE_NAMES = ("session", "sess", "sid", "phpsessid", "jsessionid", "connect.sid", "auth")
 
 
 class BrokenAuthModule(BaseModule):
@@ -87,5 +91,106 @@ class BrokenAuthModule(BaseModule):
             except Exception:
                 pass
 
+        # Session token quality — a check that's entirely NEW information,
+        # not overlapping with the flag-presence checks above (HttpOnly/
+        # Secure/SameSite say nothing about whether the token VALUE itself
+        # is any good; a perfectly-flagged cookie holding a 6-digit
+        # sequential counter is still trivially guessable).
+        if self._test_token_quality(s):
+            found += 1
+
         if found == 0:
             self.ui.info("No session security issues detected.")
+
+    def _test_token_quality(self, _unused_session) -> bool:
+        """
+        Fetch base_url with N fully independent (fresh cookie jar) sessions
+        and compare the session-cookie VALUES issued each time — catches a
+        static/shared token (zero session isolation between different
+        clients) or a low-entropy/predictable one (short, purely numeric,
+        or sequential across samples). Deliberately uses a brand-new
+        session per sample rather than reusing one — a persistent session
+        only gets a fresh Set-Cookie on its first request in general, so
+        sampling through one shared jar would just see the SAME token
+        reused, telling us nothing about how the server generates them for
+        genuinely different clients.
+        """
+        samples = []
+        for _ in range(3):
+            fresh = self._session()
+            try:
+                resp = fresh.get(self.base_url, timeout=self.timeout)
+            except Exception:
+                continue
+            for cookie in resp.cookies:
+                if any(sn in cookie.name.lower() for sn in SESSION_COOKIE_NAMES) and cookie.value:
+                    samples.append((cookie.name, cookie.value))
+                    break  # one session-shaped cookie per fresh client is enough
+            time.sleep(self.delay)
+
+        if len(samples) < 2:
+            return False
+
+        name = samples[0][0]
+        values = [v for _, v in samples]
+
+        if len(set(values)) == 1:
+            self.db.add(
+                title=f"Broken Auth — Static/Shared Session Token ({name})",
+                severity="critical", url=self.base_url, module=self.NAME,
+                description=(
+                    f"{len(samples)} independent, unauthenticated clients (separate cookie jars, "
+                    f"no shared state) all received the IDENTICAL session cookie value for "
+                    f"'{name}'. Sessions aren't being isolated per-client at all — anyone can "
+                    "hijack any other user's session simply by using this same static token, "
+                    "no theft required."
+                ),
+                remediation="Generate a fresh, cryptographically random session identifier for every new session — never issue the same token to different clients.",
+                cvss="9.8", confidence="CONFIRMED", confidence_score=95,
+                validation_steps=["multiple_independent_clients_sampled", "identical_token_issued_to_all"],
+                evidence=[f"Sample values: {values}"],
+            )
+            self.ui.find("critical", f"Static/shared session token: {name}", self.base_url)
+            return True
+
+        shortest = min(len(v) for v in values)
+        all_numeric = all(v.isdigit() for v in values)
+        looks_sequential = False
+        if all_numeric:
+            try:
+                nums = sorted(int(v) for v in values)
+                diffs = [nums[i + 1] - nums[i] for i in range(len(nums) - 1)]
+                looks_sequential = bool(diffs) and all(0 < d <= 1000 for d in diffs)
+            except (ValueError, OverflowError):
+                pass
+
+        if shortest < 16 or all_numeric or looks_sequential:
+            reasons = []
+            if shortest < 16:
+                reasons.append(f"short length ({shortest} chars — recommend 128+ bits of entropy, "
+                                "e.g. 22+ base64 chars or 32+ hex chars)")
+            if all_numeric:
+                reasons.append("purely numeric (a tiny fraction of the character-set entropy a "
+                                "random alphanumeric/base64 token would have)")
+            if looks_sequential:
+                reasons.append("values increase sequentially/near-sequentially across independent "
+                                "samples — highly predictable")
+
+            self.db.add(
+                title=f"Broken Auth — Weak/Predictable Session Token ({name})",
+                severity="high", url=self.base_url, module=self.NAME,
+                description=(
+                    f"Session token '{name}' shows signs of weak entropy across "
+                    f"{len(samples)} independent samples: {'; '.join(reasons)}. A predictable "
+                    "or low-entropy token can be brute-forced or guessed outright, enabling "
+                    "session hijacking without ever needing to steal a real token."
+                ),
+                remediation="Generate session tokens with a CSPRNG and at least 128 bits of entropy (32+ random bytes, base64/hex encoded) — never sequential counters or short/numeric values.",
+                cvss="8.1", confidence="MEDIUM", confidence_score=65,
+                validation_steps=["multiple_independent_clients_sampled", "entropy_heuristics_failed"],
+                evidence=[f"Sample values: {values}"],
+            )
+            self.ui.find("high", f"Weak/predictable session token: {name}", self.base_url)
+            return True
+
+        return False

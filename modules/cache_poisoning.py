@@ -54,6 +54,13 @@ class CachePoisoningModule(BaseModule):
             "X-Forwarded-Host": poison_marker,
             "X-Original-URL": f"/{poison_marker}",
             "X-Host": poison_marker,
+            # Additional classic unkeyed-header vectors — a CDN/cache
+            # commonly excludes these from the cache key by default while
+            # the origin still reads and reflects them.
+            "X-Forwarded-Scheme": poison_marker,
+            "X-Forwarded-Server": poison_marker,
+            "X-Rewrite-URL": f"/{poison_marker}",
+            "Forwarded": f"host={poison_marker}",
         }
 
         try:

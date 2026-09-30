@@ -2,6 +2,7 @@
 OpenRedirectModule — GhostRecon module.
 Detects unvalidated redirect/forward vulnerabilities.
 """
+import re
 import time
 import urllib.parse
 
@@ -65,6 +66,43 @@ class OpenRedirectModule(BaseModule):
 
                         # Check for redirect to our canary domain
                         location = resp.headers.get("Location", "")
+
+                        # SPA/JS-driven redirects never set a Location
+                        # header at all — the page loads normally (200) and
+                        # client-side JS reads the param and assigns
+                        # location.href/window.location itself. A response
+                        # body echoing our exact canary URL right next to a
+                        # JS redirect sink is strong circumstantial evidence
+                        # of exactly that, a class of open redirect the
+                        # Location-header-only check above can never see.
+                        if not location and resp.status_code == 200 and test_url in resp.text:
+                            js_redirect = self._check_js_redirect_sink(resp.text, test_url)
+                            if js_redirect:
+                                self.db.add(
+                                    title=f"Open Redirect (Client-Side) via '{param}' Parameter",
+                                    severity="medium", url=endpoint, module=self.NAME,
+                                    description=(
+                                        f"Parameter '{param}' is reflected directly next to a client-side "
+                                        f"redirect sink ({js_redirect}) in the page's own JavaScript. Unlike "
+                                        "a server-side Location-header redirect, the browser never sees this "
+                                        "in a network response — it's assigned to location/window.location "
+                                        "by the page's own script — but the phishing/SSO-bypass impact is "
+                                        "the same."
+                                    ),
+                                    remediation=(
+                                        "Validate redirect targets against a whitelist before ever passing "
+                                        "them to location.href/location.replace/window.location assignment "
+                                        "client-side, exactly as you would a server-side redirect."
+                                    ),
+                                    cvss="6.1",
+                                    confidence="MEDIUM",
+                                    confidence_score=65,
+                                    validation_steps=["canary_reflected_in_body", "js_redirect_sink_nearby"],
+                                    evidence=[f"Sink: {js_redirect}", f"Payload: {test_url}"],
+                                )
+                                self.ui.find("medium", f"Open Redirect (client-side) via '{param}'", endpoint)
+                                found += 1
+                                break
 
                         if canary_domain in location:
                             self.db.add(
@@ -161,3 +199,25 @@ class OpenRedirectModule(BaseModule):
                 if found + already_found > 10:
                     return found
         return found
+
+    def _check_js_redirect_sink(self, body, test_url):
+        """Return a short description if `test_url` appears within a few
+        characters of a common client-side redirect sink, else None. A
+        proximity check (not just 'both exist somewhere on the page') is
+        what distinguishes 'this value feeds a redirect' from 'this value
+        is reflected literally anywhere on an entire multi-KB page'."""
+        idx = body.find(test_url)
+        if idx == -1:
+            return None
+        window = body[max(0, idx - 150):idx + 150]
+        sinks = [
+            (r'location\s*\.\s*href\s*=', "location.href assignment"),
+            (r'location\s*\.\s*replace\s*\(', "location.replace()"),
+            (r'window\s*\.\s*location\s*=', "window.location assignment"),
+            (r'\.\s*assign\s*\(', "location.assign()"),
+            (r'window\s*\.\s*open\s*\(', "window.open()"),
+        ]
+        for pattern, label in sinks:
+            if re.search(pattern, window, re.IGNORECASE):
+                return label
+        return None

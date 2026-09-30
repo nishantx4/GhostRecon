@@ -130,6 +130,14 @@ class SSTIModule(BaseModule):
         # and otherwise completely invisible to this module.
         found += self._test_api_endpoints(s)
 
+        # Classic HTML form POST bodies — comment/profile/contact-message
+        # forms are one of the most common real-world SSTI surfaces
+        # (server-side templated confirmation emails, admin notification
+        # panels that render the submitted text), and were entirely
+        # untested: everything above only ever covered GET query strings
+        # and JSON bodies.
+        found += self._test_forms(s)
+
         # Check for template error messages (lower confidence)
         if found == 0:
             self._check_template_errors(s, endpoints, test_params)
@@ -196,6 +204,74 @@ class SSTIModule(BaseModule):
                             evidence=[f"Payload: {payload}", f"Expected: {expected}", f"Engine: {engine}"],
                         )
                         self.ui.find("critical", f"SSTI via '{prop}' JSON body ({engine})", url)
+                        found += 1
+                        break
+                    time.sleep(self.delay)
+
+                if found > 5:
+                    return found
+        return found
+
+    def _test_forms(self, s) -> int:
+        """Same math-eval probe technique as the query-string/JSON-body
+        tests above, applied to real crawled HTML forms — a distinct
+        injection surface (form-urlencoded POST) that neither of those
+        cover."""
+        found = 0
+        for form in self.ctx.get("forms", []):
+            if form.get("method", "GET").upper() not in ("POST", "PUT", "PATCH"):
+                continue
+            action = form.get("action", self.base_url)
+            method = form.get("method", "POST").upper()
+            inputs = dict(form.get("inputs", {}))
+            if not inputs:
+                continue
+
+            for field in list(inputs.keys()):
+                baseline_body = dict(inputs)
+                baseline_body[field] = "ghostrecon_baseline_test"
+                try:
+                    baseline_resp = s.request(method, action, data=baseline_body, timeout=self.timeout)
+                    baseline_text = baseline_resp.text
+                except Exception:
+                    continue
+
+                for payload, expected, engine in self.PROBES:
+                    tampered_body = dict(inputs)
+                    tampered_body[field] = payload
+                    try:
+                        resp = s.request(method, action, data=tampered_body, timeout=self.timeout)
+                    except Exception:
+                        continue
+
+                    if expected in resp.text:
+                        if expected in baseline_text:
+                            continue
+                        if payload in resp.text:
+                            cleaned = resp.text.replace(payload, "")
+                            if expected not in cleaned:
+                                continue
+
+                        self.db.add(
+                            title=f"SSTI — Template Injection via '{field}' (Form body, {engine})",
+                            severity="critical", url=action, module=self.NAME,
+                            description=(
+                                f"Form field '{field}' (submitted via {method} to {action}) is "
+                                f"vulnerable to Server-Side Template Injection. Payload '{payload}' "
+                                f"was evaluated to '{expected}' by the template engine (likely "
+                                f"{engine}). This can lead to Remote Code Execution."
+                            ),
+                            remediation=(
+                                "Never pass user input directly to template engines. Use sandboxed "
+                                "template rendering and strict input validation."
+                            ),
+                            cvss="9.8",
+                            confidence="CONFIRMED",
+                            confidence_score=95,
+                            validation_steps=["baseline_checked", "math_evaluated", "not_literal_reflection"],
+                            evidence=[f"Payload: {payload}", f"Expected: {expected}", f"Engine: {engine}"],
+                        )
+                        self.ui.find("critical", f"SSTI via '{field}' form field ({engine})", action)
                         found += 1
                         break
                     time.sleep(self.delay)

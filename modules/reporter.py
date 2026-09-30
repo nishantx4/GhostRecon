@@ -82,6 +82,15 @@ class ReportModule(BaseModule):
                 md += "\n"
             md += "---\n\n"
 
+        # AI/local vulnerability chain analysis — BUG FIX: this used to be
+        # computed and printed live to the terminal, then discarded; now
+        # persisted into ctx by session.py and included here so it survives
+        # into the saved report instead of only existing in scroll history.
+        chain_analysis = self.ctx.get("chain_analysis")
+        if chain_analysis:
+            md += "## Vulnerability Chain Analysis\n\n"
+            md += chain_analysis.strip() + "\n\n---\n\n"
+
         # XSS PoCs
         xss_pocs = self.ctx.get("xss_pocs", [])
         if xss_pocs:

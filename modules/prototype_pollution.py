@@ -69,6 +69,8 @@ class PrototypePollutionModule(BaseModule):
                 found += 1
             if self._test_query_string(s, base):
                 found += 1
+            if self._test_form_body(s, base):
+                found += 1
 
         if found == 0:
             self.ui.info("No Prototype Pollution vulnerabilities detected.")
@@ -113,6 +115,30 @@ class PrototypePollutionModule(BaseModule):
         verdict = self._compare(resp_pollute, resp_control)
         if verdict:
             self._report(base_url, "GET", "__proto__ (query string)", marker, verdict)
+            return True
+        return False
+
+    def _test_form_body(self, s, base_url):
+        """
+        application/x-www-form-urlencoded bodies get the SAME bracket-
+        notation treatment as the query string above (Node's qs/body-parser
+        middleware parses both identically into nested objects), but this
+        is a genuinely separate request/content-type a server-side router
+        can handle completely differently from a query string — a target
+        that strips '__proto__' from URL query parsing but not from its
+        POST body parser (or vice versa) is a realistic split, so testing
+        only one is a real coverage gap, not redundant with the other.
+        """
+        marker = f"gr_pp_{random.randint(100000, 999999)}"
+        try:
+            resp_pollute = s.post(base_url, data={f"__proto__[{marker}]": "1"}, timeout=self.timeout)
+            resp_control = s.post(base_url, data={f"ghostreconHarmless[{marker}]": "1"}, timeout=self.timeout)
+        except Exception:
+            return False
+
+        verdict = self._compare(resp_pollute, resp_control)
+        if verdict:
+            self._report(base_url, "POST", "__proto__ (form-urlencoded body)", marker, verdict)
             return True
         return False
 

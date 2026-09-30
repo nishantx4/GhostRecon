@@ -30,6 +30,13 @@ SIGNATURES = [
     (r'^a:\d+:\{', "PHP Array Serialization"),
 ]
 
+# Python pickle protocol markers (raw bytes: \x80 + protocol version 2-5).
+# Deliberately checked against the RAW decoded BYTES, not force-decoded
+# UTF-8 text like everything else below — pickle is a binary format, and
+# .decode('utf-8', errors='ignore') silently mangles/drops exactly the
+# byte sequence this check needs to see.
+PICKLE_MAGIC = (b'\x80\x02', b'\x80\x03', b'\x80\x04', b'\x80\x05')
+
 
 def _check_value(val: str):
     """Return a signature name if `val` looks like a serialized blob, else None."""
@@ -42,7 +49,10 @@ def _check_value(val: str):
                 return name
 
         if len(decoded) % 4 == 0 and re.match(r'^[a-zA-Z0-9+/]{8,}={0,2}$', decoded):
-            b64_decoded = base64.b64decode(decoded).decode('utf-8', errors='ignore')
+            raw_bytes = base64.b64decode(decoded)
+            if raw_bytes[:2] in PICKLE_MAGIC:
+                return "Python Pickle Serialization (Base64)"
+            b64_decoded = raw_bytes.decode('utf-8', errors='ignore')
             for sig, name in SIGNATURES:
                 if re.search(sig, b64_decoded):
                     return name

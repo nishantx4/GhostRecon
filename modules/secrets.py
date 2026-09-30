@@ -56,6 +56,49 @@ SENSITIVE_FILES = [
      ['"', ":"]),
     ("/application.properties", "Spring Boot Config",        "text/",
      ["spring.", "server.port", "datasource", "="]),
+    # Git repository exposure — one of the single highest-value checks in
+    # real-world bug bounty hunting: a publicly-walkable .git directory
+    # means the FULL source history (often including secrets committed and
+    # later "removed") is reconstructable with a tool like git-dumper.
+    ("/.git/HEAD",             "Git Repository Exposed",     "text/",
+     ["ref: refs/heads"]),
+    ("/.git/config",           "Git Config Exposed",         "text/",
+     ["[core]", "repositoryformatversion"]),
+    ("/.git/logs/HEAD",        "Git Reflog Exposed",         "text/",
+     ["commit", "checkout:"]),
+    ("/.svn/entries",          "SVN Repository Exposed",     "text/",
+     ["dir", "svn:"]),
+    # Container/orchestration config — commonly leaks internal service
+    # topology and, frequently, plaintext env-var secrets passed to containers.
+    ("/docker-compose.yml",    "Docker Compose Config",      "text/",
+     ["services:", "image:", "environment:"]),
+    ("/Dockerfile",            "Dockerfile Exposed",         "text/",
+     ["FROM ", "RUN ", "COPY ", "ENV "]),
+    # .NET / IIS — web.config and appsettings.json are the two most common
+    # places a connection string with embedded credentials ends up.
+    ("/web.config",            "IIS/.NET Config",            "text/",
+     ["connectionString", "<configuration>", "appSettings"]),
+    ("/appsettings.json",      "ASP.NET Core Config",        "application/json",
+     ["ConnectionStrings", "ConnectionString"]),
+    # Registry/CI auth tokens — small files, but the token inside is a
+    # direct credential, not just a fingerprinting hint.
+    ("/.npmrc",                "NPM Registry Config",        "text/",
+     ["_authToken", "//registry", "_auth"]),
+    ("/.pypirc",               "PyPI Registry Config",       "text/",
+     ["[distutils]", "password", "repository"]),
+    # phpinfo() — full server/environment disclosure (paths, loaded
+    # extensions, sometimes full request headers including cookies).
+    ("/phpinfo.php",           "PHPInfo Exposed",            "text/",
+     ["phpinfo()", "PHP Version", "Zend Engine"]),
+    ("/info.php",              "PHPInfo Exposed",            "text/",
+     ["phpinfo()", "PHP Version", "Zend Engine"]),
+    # Raw database dumps left in the web root.
+    ("/backup.sql",            "Database Dump Exposed",      "text/",
+     ["INSERT INTO", "CREATE TABLE", "-- MySQL dump"]),
+    ("/dump.sql",              "Database Dump Exposed",      "text/",
+     ["INSERT INTO", "CREATE TABLE", "-- MySQL dump"]),
+    ("/database.sql",          "Database Dump Exposed",      "text/",
+     ["INSERT INTO", "CREATE TABLE", "-- MySQL dump"]),
 ]
 
 

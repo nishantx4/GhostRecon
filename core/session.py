@@ -249,7 +249,7 @@ class ScanSession:
             wanted += ['subfinder', 'katana', 'waybackurls']
         if 'nuclei' in self.modules:
             wanted.append('nuclei')
-        if 'ssrf' in self.modules:
+        if 'ssrf' in self.modules or 'xxe' in self.modules:
             wanted.append('interactsh-client')
         wanted = sorted(set(wanted))
         if not wanted:
@@ -549,7 +549,15 @@ class ScanSession:
             return
         self.ui.section("AI Vulnerability Chain Analysis")
         self._emit("phase_started", {"name": "AI Chain Analysis"})
-        self.ai.analyze_chains(self.target, self.db.findings)
+        # BUG FIX: the return value (the full chain-analysis writeup — attack
+        # paths, bounty estimates, PoC outlines) was being discarded here.
+        # It printed to the terminal and then was gone forever — never
+        # reached the saved JSON/Markdown report, so it didn't survive past
+        # the current scroll buffer. Stashed into context so
+        # reporter.py can include it as a real report section.
+        result = self.ai.analyze_chains(self.target, self.db.findings)
+        if result:
+            self.context['chain_analysis'] = result
 
     def _print_summary(self):
         elapsed = time.time() - self.start_time

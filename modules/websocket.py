@@ -102,12 +102,33 @@ class WebSocketModule(BaseModule):
         except Exception:
             return None
 
+    def _origin_variants(self):
+        """
+        Multiple bypass-shaped origins, not just one unrelated domain —
+        mirrors cors.py's origin matrix. A server that correctly rejects a
+        totally unrelated origin might still fall for a same-app-looking
+        subdomain-confusion variant (an attacker-controlled subdomain, or a
+        naive substring check), which a single-origin test can never reveal.
+        """
+        target = self.target.split(':')[0]
+        return [
+            (self.EVIL_ORIGIN, "unrelated origin"),
+            (f"https://evil.{target}", "attacker subdomain of target"),
+            (f"https://{target}.evil.com", "target-as-substring-of-attacker-domain"),
+            ("null", "null origin (sandboxed iframe / data: URI)"),
+        ]
+
     def _test_endpoint(self, endpoint: str) -> bool:
         legit_origin = self.base_url.rstrip("/")
-        evil_accepted = self._handshake(endpoint, self.EVIL_ORIGIN)
+        accepted_variants = []
 
-        if evil_accepted is not True:
-            return False  # couldn't reach it, or it correctly rejected the evil origin
+        for origin, label in self._origin_variants():
+            result = self._handshake(endpoint, origin)
+            if result is True:
+                accepted_variants.append((origin, label))
+
+        if not accepted_variants:
+            return False  # couldn't reach it, or every bypass variant was correctly rejected
 
         # Confirm this endpoint is genuinely live (not a coincidental accept-anything
         # response) by also completing a handshake with the legitimate origin.
@@ -115,31 +136,30 @@ class WebSocketModule(BaseModule):
         if legit_accepted is not True:
             return False
 
+        variant_list = ", ".join(f"'{o}' ({label})" for o, label in accepted_variants)
         self.db.add(
             title="Cross-Site WebSocket Hijacking (CSWSH)",
             severity="high", url=endpoint, module=self.NAME,
             description=(
                 f"The WebSocket endpoint at {endpoint} completed a full handshake with "
-                f"an arbitrary cross-origin Origin header ('{self.EVIL_ORIGIN}'), the same "
-                "as it does for the legitimate origin. If this WebSocket relies on ambient "
-                "credentials (cookies, session state) for authentication rather than a "
+                f"{len(accepted_variants)} attacker-controllable Origin value(s) — {variant_list} "
+                "— the same as it does for the legitimate origin. If this WebSocket relies on "
+                "ambient credentials (cookies, session state) for authentication rather than a "
                 "per-connection token, a malicious page can open a cross-origin WebSocket "
                 "connection as the victim and hijack their session."
             ),
             remediation=(
-                "Validate the Origin header during the WebSocket handshake and reject any "
-                "value that doesn't match the expected domain(s). Do not rely solely on "
-                "cookies for WebSocket authentication — require a CSRF-style token in the "
-                "handshake (e.g. a query param validated server-side)."
+                "Validate the Origin header during the WebSocket handshake with an EXACT "
+                "allow-list match — never substring/suffix matching, and explicitly reject "
+                "'null'. Do not rely solely on cookies for WebSocket authentication — require a "
+                "CSRF-style token in the handshake (e.g. a query param validated server-side)."
             ),
             cvss="7.4",
             confidence="HIGH",
             confidence_score=85,
-            evidence=[
-                f"Handshake with Origin '{self.EVIL_ORIGIN}': accepted",
-                f"Handshake with legitimate Origin '{legit_origin}': accepted",
-            ],
-            validation_steps=["real_ws_handshake_completed", "evil_origin_accepted", "legit_origin_control_accepted"],
+            evidence=[f"Accepted Origin '{o}' ({label})" for o, label in accepted_variants]
+                     + [f"Handshake with legitimate Origin '{legit_origin}': accepted"],
+            validation_steps=["real_ws_handshake_completed", "bypass_origin_accepted", "legit_origin_control_accepted"],
         )
-        self.ui.find("high", "CSWSH — cross-origin WebSocket handshake accepted", endpoint)
+        self.ui.find("high", f"CSWSH — {len(accepted_variants)} bypass origin(s) accepted", endpoint)
         return True

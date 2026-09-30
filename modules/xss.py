@@ -119,6 +119,16 @@ class XSSModule(BaseModule):
             "Accept-Language": "en-US,en;q=0.5",
         })
         s.verify = False
+        # This module bypasses BaseModule._session() (custom UA/Accept
+        # headers), which also means it was silently skipping the
+        # process-wide adaptive-throttle hook every other module gets —
+        # attach it directly so XSS testing (often the most request-heavy
+        # module, per-param x per-payload) participates in backoff too.
+        try:
+            from modules import _adaptive_response_hook
+            s.hooks.setdefault("response", []).append(_adaptive_response_hook)
+        except Exception:
+            pass
         return s
 
     # ------------------------------------------------------------------
@@ -303,11 +313,23 @@ class XSSModule(BaseModule):
 
     # ------------------------------------------------------------------
     def _send(self, url, method, params, data):
+        # BUG FIX: this never attached auth headers/cookies at all — XSS
+        # testing ran fully unauthenticated even when --header/--cookie was
+        # supplied, or when another module captured a live credential
+        # mid-scan (the flagship credential-propagation feature). Every
+        # authenticated-only page (profile forms, admin panels, dashboards
+        # — exactly where stored/reflected XSS most often actually lives)
+        # was completely invisible to this module until now.
+        self._throttle()
+        headers = self.auth_headers()
+        cookies = self.auth_cookies()
         try:
             if method == "GET":
-                return self.session.get(url, params=params, timeout=self.timeout)
+                return self.session.get(url, params=params, timeout=self.timeout,
+                                         headers=headers, cookies=cookies)
             else:
-                return self.session.post(url, data=data, params=params, timeout=self.timeout)
+                return self.session.post(url, data=data, params=params, timeout=self.timeout,
+                                          headers=headers, cookies=cookies)
         except RequestException:
             return None
 

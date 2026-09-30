@@ -91,12 +91,16 @@ class JSModule(BaseModule):
             """, re.VERBOSE
         )
 
+        seen_js = set()
         for js_url in js_files[:30]:  # Cap at 30 files
+            if js_url in seen_js:
+                continue
+            seen_js.add(js_url)
             resp = self._get(js_url)
             if not resp or resp.status_code != 200:
                 continue
             content = resp.text
-            
+
             # Secret Extraction
             for pattern, secret_type in self.SECRET_PATTERNS:
                 for match in re.finditer(pattern, content, re.I):
@@ -107,7 +111,15 @@ class JSModule(BaseModule):
                     if any(s in val.lower() for s in skip):
                         continue
                     found_secrets.append((js_url, secret_type, val[:40]))
-                    
+
+            # ── Source map discovery ──────────────────────────────────
+            # A deployed .js.map file leaks the ORIGINAL, unminified source
+            # (via sourcesContent) — often with comments, full variable
+            # names, and secrets that were stripped/renamed out of the
+            # minified bundle itself. This is a distinct, high-value
+            # surface the minified-content scan above can never see.
+            found_secrets.extend(self._check_source_map(js_url, content))
+
             # Endpoint Extraction (LinkFinder)
             for match in re.finditer(link_regex, content):
                 ep = match.group(1).strip()
@@ -159,6 +171,67 @@ class JSModule(BaseModule):
                 self.ui.find("high", f"JS Secret: {stype}", url)
         else:
             self.ui.info("No secrets found in JavaScript files.")
+
+    def _check_source_map(self, js_url, js_content):
+        """
+        Probe for a source map for this JS file — the standard convention
+        is `{file}.map`, and minifiers also usually emit a
+        `//# sourceMappingURL=...` comment naming the exact path (which can
+        differ from the convention, e.g. a hashed build filename). If found
+        and it carries `sourcesContent` (the original, pre-minification
+        source embedded inline — common with webpack/esbuild "inline
+        sources" mode), the SAME secret-pattern scan runs against the real
+        source instead of the minified bundle.
+        """
+        found = []
+        candidates = [js_url + ".map"]
+
+        m = re.search(r'//[#@]\s*sourceMappingURL=([^\s]+)', js_content)
+        if m:
+            mapped = m.group(1).strip()
+            if not mapped.startswith("data:"):  # inline data-URI maps aren't worth a second fetch
+                candidates.append(urllib.parse.urljoin(js_url, mapped))
+
+        for map_url in dict.fromkeys(candidates):  # de-dupe, preserve order
+            try:
+                resp = self._get(map_url)
+            except Exception:
+                continue
+            if not resp or resp.status_code != 200:
+                continue
+            try:
+                data = resp.json()
+            except Exception:
+                continue
+            if not isinstance(data, dict) or "sources" not in data:
+                continue
+
+            self.ui.ok(f"Source map found: {map_url} ({len(data.get('sources', []))} source file(s))")
+            sources_content = data.get("sourcesContent") or []
+            sources = data.get("sources") or []
+
+            for i, src_text in enumerate(sources_content):
+                if not isinstance(src_text, str) or len(src_text) < 20:
+                    continue
+                src_name = sources[i] if i < len(sources) else f"source[{i}]"
+                for pattern, secret_type in self.SECRET_PATTERNS:
+                    for match in re.finditer(pattern, src_text, re.I):
+                        val = match.group(1) if len(match.groups()) > 0 else match.group(0)
+                        skip = {"your_key", "your_secret", "example", "placeholder",
+                                "changeme", "xxxxxxxx", "aaaa", "1234", "test"}
+                        if any(s in val.lower() for s in skip):
+                            continue
+                        found.append((f"{map_url} (source: {src_name})", secret_type, val[:40]))
+
+            if not sources_content and sources:
+                # No inline sourcesContent, but the map still names real
+                # original file paths — lower-value than a secret, but
+                # still genuine internal-structure disclosure worth a look.
+                self.ui.info(f"  Source map lists {len(sources)} original file path(s) "
+                              f"(no inline source content): {', '.join(sources[:5])}"
+                              + ("..." if len(sources) > 5 else ""))
+            break  # one working map per JS file is enough
+        return found
 
     @staticmethod
     def _shannon_entropy(s: str) -> float:

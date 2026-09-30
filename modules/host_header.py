@@ -27,6 +27,10 @@ class HostHeaderModule(BaseModule):
             {"Host": evil_host},
             {"X-Forwarded-Host": evil_host},
             {"X-Host": evil_host},
+            {"X-Forwarded-Server": evil_host},
+            {"X-Original-Host": evil_host},
+            {"X-HTTP-Host-Override": evil_host},
+            {"Forwarded": f"host={evil_host}"},
         ]
 
         for headers in headers_to_test:

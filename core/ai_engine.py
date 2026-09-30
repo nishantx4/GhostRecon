@@ -586,7 +586,16 @@ class AIEngine:
     # LOCAL FALLBACK ENGINE
     # =========================================================================
 
-    def _local_chain_analysis(self, target: str, findings: list):
+    def _local_chain_analysis(self, target: str, findings: list) -> str:
+        """Rule-based fallback chain analysis for when no AI key is
+        configured. Prints the same live terminal output as before, but —
+        BUG FIX — now also BUILDS and RETURNS a markdown string, since it
+        previously had no return statement at all (implicit None). That
+        meant analyze_chains()'s caller (core/session.py) had nothing to
+        save into the report for the — likely majority — of users running
+        without an NVIDIA API key: the entire chain analysis only ever
+        existed in the live terminal scroll buffer and was gone the moment
+        the scan finished."""
         def has(kw):
             return any(
                 kw.lower() in f["title"].lower() or
@@ -615,6 +624,25 @@ class AIEngine:
         if has("sqli") or has("sql injection"):
             chains.append(("SQL Injection → Database Dump → Full Compromise", "P1 Critical", "$5k–$25k"))
 
+        lines = ["## Local Chain Analysis (no AI key configured)", ""]
+        if chains:
+            for name, sev, bounty in chains:
+                lines.append(f"- **{name}**")
+                lines.append(f"  Severity: {sev} | Est. Bounty: {bounty}")
+        else:
+            lines.append("No chains detected — focus on individual high-severity findings.")
+
+        order    = ["critical", "high", "medium", "low", "info"]
+        sorted_f = sorted(findings, key=lambda f: order.index(f["severity"]))
+        bounty_map = {
+            "critical": "$3k–$15k", "high": "$1k–$5k",
+            "medium":   "$200–$1k", "low":  "$50–$200", "info": "$0–$50",
+        }
+        lines.append("")
+        lines.append("### Priority Order")
+        for i, f in enumerate(sorted_f[:8], 1):
+            lines.append(f"{i}. [{f['severity'].upper()}] {f['title']} — Est. {bounty_map.get(f['severity'], 'N/A')}")
+
         if self.ui:
             if chains:
                 self.ui.blank()
@@ -625,17 +653,13 @@ class AIEngine:
             else:
                 self.ui.info("No chains detected — focus on individual high-severity findings.")
 
-            order    = ["critical", "high", "medium", "low", "info"]
-            sorted_f = sorted(findings, key=lambda f: order.index(f["severity"]))
             self.ui.blank()
             self.ui.subsection("Priority Order")
-            bounty_map = {
-                "critical": "$3k–$15k", "high": "$1k–$5k",
-                "medium":   "$200–$1k", "low":  "$50–$200", "info": "$0–$50",
-            }
             for i, f in enumerate(sorted_f[:8], 1):
                 self.ui.bullet(
                     f"#{i} [{f['severity'].upper()}] {f['title']}  —  "
                     f"Est. {bounty_map.get(f['severity'], 'N/A')}",
                     indent=4,
                 )
+
+        return "\n".join(lines)

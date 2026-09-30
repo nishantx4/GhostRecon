@@ -23,6 +23,15 @@ PRIVILEGE_FIELDS = [
     ("isAdmin", True), ("is_admin", True), ("admin", True),
     ("role", "admin"), ("roleId", 1), ("permissions", ["admin"]),
     ("verified", True), ("is_verified", True), ("premium", True),
+    # Framework-convention privilege flags (Django/Rails-style).
+    ("is_staff", True), ("is_superuser", True), ("staff", True),
+    # Business-logic / financial fields — mass assignment here isn't
+    # privilege escalation, it's direct monetary impact (free/discounted
+    # orders, inflated balances), just as real-world and just as commonly
+    # missed by an allow-list that was only ever written with "role" in mind.
+    ("price", 0), ("amount", 0), ("total", 0), ("discount", 100),
+    ("balance", 999999), ("credit", 999999), ("plan", "enterprise"),
+    ("tier", "enterprise"), ("subscription", "premium"), ("quota", 999999),
 ]
 
 
@@ -35,9 +44,9 @@ class MassAssignmentModule(BaseModule):
             return
 
         s = self._session()
-        targets = self._collect_targets()
+        targets = self._collect_targets() + self._collect_form_targets()
         if not targets:
-            self.ui.info("No suitable JSON endpoints found for Mass Assignment testing.")
+            self.ui.info("No suitable JSON endpoints or forms found for Mass Assignment testing.")
             return
 
         found = 0
@@ -83,13 +92,47 @@ class MassAssignmentModule(BaseModule):
                     })
         return targets
 
+    def _collect_form_targets(self):
+        """
+        Classic HTML forms (profile/settings updates, checkout, account
+        edit) are just as valid a mass-assignment surface as a JSON API —
+        adding a hidden field to a form POST that the server-side handler
+        blindly binds is the ORIGINAL mass-assignment vulnerability shape
+        (predates JSON APIs entirely). Previously only JSON bodies were
+        ever tested here.
+        """
+        targets = []
+        for form in self.ctx.get("forms", []):
+            if form.get("method", "GET").upper() not in ("POST", "PUT", "PATCH"):
+                continue
+            inputs = dict(form.get("inputs", {}))
+            if not inputs:
+                continue
+            targets.append({
+                "url": form.get("action", self.base_url),
+                "method": form.get("method", "POST").upper(),
+                "headers": {}, "base_body": inputs, "body_mode": "form",
+            })
+        return targets
+
     def _test_target(self, session, target):
         url, method, headers, base_body = (
             target["url"], target["method"], target["headers"], target["base_body"]
         )
+        # "form" targets (classic HTML forms) send form-encoded bodies and
+        # can't carry non-scalar values (list/dict PRIVILEGE_FIELDS entries
+        # would just get str()-mangled by requests) — restrict candidates
+        # to scalar values for those. JSON targets (OpenAPI/guessed API
+        # endpoints) are unrestricted, same as before.
+        is_form = target.get("body_mode") == "form"
+
+        def send(body):
+            if is_form:
+                return session.request(method, url, data=body, headers=headers, timeout=self.timeout)
+            return session.request(method, url, json=body, headers=headers, timeout=self.timeout)
 
         try:
-            baseline_resp = session.request(method, url, json=base_body, headers=headers, timeout=self.timeout)
+            baseline_resp = send(base_body)
         except Exception:
             return False
         baseline_json = self._safe_json(baseline_resp)
@@ -97,9 +140,11 @@ class MassAssignmentModule(BaseModule):
         for field, value in PRIVILEGE_FIELDS:
             if field in base_body:
                 continue  # already a legitimate field for this endpoint
+            if is_form and isinstance(value, (list, dict)):
+                continue  # can't express a non-scalar in a form-encoded body
             tampered_body = {**base_body, field: value}
             try:
-                resp = session.request(method, url, json=tampered_body, headers=headers, timeout=self.timeout)
+                resp = send(tampered_body)
             except Exception:
                 continue
             if resp.status_code not in (200, 201):
@@ -120,9 +165,10 @@ class MassAssignmentModule(BaseModule):
             if self._find_key(baseline_json, field) is not None:
                 continue
 
+            body_desc = "form-encoded body" if is_form else "JSON body"
             title = f"Mass Assignment: '{field}' field bound from client input"
             desc = (
-                f"Sending an unexpected '{field}={value}' field in the JSON body of a {method} "
+                f"Sending an unexpected '{field}={value}' field in the {body_desc} of a {method} "
                 f"request to {url} caused it to appear, with our exact value, in the parsed JSON "
                 f"response — and it was absent from a baseline request that omitted the field. "
                 f"This strongly suggests the field is bound directly onto an internal model/object "

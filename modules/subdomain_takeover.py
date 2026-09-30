@@ -91,59 +91,91 @@ class SubdomainTakeoverModule(BaseModule):
             self.ui.info("No subdomain takeover vulnerabilities detected.")
 
     def _check_subdomain(self, subdomain: str) -> bool:
-        """Check a single subdomain for takeover potential."""
-        cname_target = None
-        is_nxdomain = False
+        """Check a single subdomain for takeover potential.
 
-        # Step 1: Resolve CNAME
+        BUG FIX: the previous version set `is_nxdomain` from resolving the
+        SUBDOMAIN's own CNAME record failing — but that means `cname_target`
+        is None in exactly that case, so the `if cname_target:` guard below
+        it skipped the whole signature-matching block entirely, making the
+        `elif is_nxdomain: confirmed = True` branch unreachable dead code.
+        It could never fire for ANY of the signature-less services
+        (trafficmanager.net etc. — the exact case that branch exists for).
+        Dangling-CNAME confirmation actually requires a SEPARATE lookup: get
+        the CNAME (which resolves fine — CNAME records don't require their
+        target to resolve), THEN separately try to resolve that TARGET's own
+        A record; if THAT fails with NXDOMAIN, the target is dangling.
+        """
+        cname_target = None
+
+        # Step 1: Resolve the subdomain's CNAME (unrelated to whether the
+        # target it points to is itself alive).
         if HAS_DNS:
             try:
                 answers = dns.resolver.resolve(subdomain, "CNAME")
                 for rdata in answers:
                     cname_target = str(rdata.target).rstrip(".")
                     break
-            except dns.resolver.NXDOMAIN:
-                is_nxdomain = True
-            except dns.resolver.NoAnswer:
-                pass
             except Exception:
-                pass
+                pass  # no CNAME / doesn't resolve / timeout — nothing to check further
+
+        if not cname_target:
+            return False
 
         # Step 2: Check CNAME against known vulnerable services
-        if cname_target:
-            for service_domain, (service_name, signature) in TAKEOVER_SIGNATURES.items():
-                if service_domain in cname_target.lower():
-                    # Step 3: Verify the service is actually deprovisioned
-                    if signature and requests:
-                        confirmed = self._verify_signature(subdomain, signature)
-                    elif is_nxdomain:
-                        confirmed = True
-                    else:
-                        confirmed = False
+        for service_domain, (service_name, signature) in TAKEOVER_SIGNATURES.items():
+            if service_domain not in cname_target.lower():
+                continue
 
-                    if confirmed:
-                        self.db.add(
-                            title=f"Subdomain Takeover — {subdomain} ({service_name})",
-                            severity="high", url=f"https://{subdomain}", module=self.NAME,
-                            description=(
-                                f"Subdomain '{subdomain}' has a dangling CNAME record pointing to "
-                                f"'{cname_target}' ({service_name}). The service appears deprovisioned. "
-                                "An attacker can claim this service and serve malicious content under your domain."
-                            ),
-                            remediation=(
-                                f"Either reclaim the {service_name} resource or remove the DNS CNAME record "
-                                f"for {subdomain}."
-                            ),
-                            cvss="8.2",
-                            confidence="CONFIRMED" if signature else "HIGH",
-                            confidence_score=95 if signature else 80,
-                            validation_steps=["cname_resolved", "service_identified", "signature_verified"],
-                            evidence=[f"CNAME: {cname_target}", f"Service: {service_name}"],
-                        )
-                        self.ui.find("high", f"Subdomain Takeover: {subdomain}", f"CNAME → {cname_target}")
-                        return True
+            # Step 3: Verify the service is actually deprovisioned
+            if signature and requests:
+                confirmed = self._verify_signature(subdomain, signature)
+            else:
+                # No reliable body fingerprint for this service — the only
+                # way to confirm is checking whether the CNAME TARGET
+                # itself is dangling (its own A record fails to resolve).
+                confirmed = self._target_is_dangling(cname_target)
+
+            if confirmed:
+                self.db.add(
+                    title=f"Subdomain Takeover — {subdomain} ({service_name})",
+                    severity="high", url=f"https://{subdomain}", module=self.NAME,
+                    description=(
+                        f"Subdomain '{subdomain}' has a dangling CNAME record pointing to "
+                        f"'{cname_target}' ({service_name}). The service appears deprovisioned. "
+                        "An attacker can claim this service and serve malicious content under your domain."
+                    ),
+                    remediation=(
+                        f"Either reclaim the {service_name} resource or remove the DNS CNAME record "
+                        f"for {subdomain}."
+                    ),
+                    cvss="8.2",
+                    confidence="CONFIRMED" if signature else "HIGH",
+                    confidence_score=95 if signature else 80,
+                    validation_steps=["cname_resolved", "service_identified", "signature_verified"],
+                    evidence=[f"CNAME: {cname_target}", f"Service: {service_name}"],
+                )
+                self.ui.find("high", f"Subdomain Takeover: {subdomain}", f"CNAME → {cname_target}")
+                return True
+
+            break  # matched a service_domain but couldn't confirm — no point checking the rest
 
         return False
+
+    def _target_is_dangling(self, cname_target: str) -> bool:
+        """True if the CNAME TARGET's own A record fails to resolve
+        (NXDOMAIN) — the correct signal for a dangling CNAME on a service
+        with no reliable body fingerprint. Any other outcome (resolves
+        fine, timeout, no DNS available) is NOT treated as dangling —
+        inconclusive should never become a false "confirmed"."""
+        if not HAS_DNS:
+            return False
+        try:
+            dns.resolver.resolve(cname_target, "A")
+            return False  # resolves fine — not dangling
+        except dns.resolver.NXDOMAIN:
+            return True
+        except Exception:
+            return False  # inconclusive (timeout, no answer, etc.) — don't guess
 
     def _verify_signature(self, subdomain: str, signature: str) -> bool:
         """HTTP request to verify the takeover signature is present."""

@@ -69,6 +69,7 @@ Think of it as your personal ghost that haunts a target, validates findings to e
 | ⏱️ **Continuous monitoring workflow** | `--generate-cron PROFILE` prints ready-to-paste cron/Task Scheduler/systemd-timer snippets tying named profiles + diff mode together. |
 | 🎯 **Smarter module scheduling** | Known-slow modules (OOB SSRF, raw-socket smuggling, CVE enrichment) are submitted to the concurrent pool first, so their idle wait overlaps with the most other work. |
 | 🩺 **Precise CVE matching** | CVE enrichment now parses NVD's structured CPE version-range configurations (not just free-text version matching), cutting false CVE matches significantly. |
+| 🔄 **Resume interrupted scans** | `--resume` (or the TUI's "Resume" checkbox) picks a killed/crashed scan back up from its checkpoint — skips modules already attempted and restores their findings instead of starting all ~39 modules over. |
 
 ---
 
@@ -188,6 +189,14 @@ python ghostrecon.py --targets targets.txt --no-tui
 # Distributed: run 4 target scans truly concurrently, each its own worker process
 python ghostrecon.py --targets targets.txt --distributed 4 --no-tui
 ```
+
+### Resume an Interrupted Scan
+```bash
+# After a scan got killed/crashed partway through, re-run the same command with --resume —
+# modules already attempted are skipped and their findings are restored from the checkpoint
+python ghostrecon.py -t example.com --resume
+```
+A checkpoint (`.ghostrecon_checkpoint_<target>.json` in `--output-dir`) is written after every module attempt and cleared once a scan completes normally, so this only kicks in for a scan that didn't finish. `recon` and `report` always re-run regardless (recon has its own separate cache; report re-aggregates everything). In the TUI, check "Resume previous interrupted scan of this target" on the setup screen instead.
 
 ### Continuous / Diff Mode
 ```bash

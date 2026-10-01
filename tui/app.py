@@ -33,8 +33,11 @@ class GhostReconApp(App):
         
         if self.scan_config.get("target"):
             self.push_screen("dashboard")
-            # Initialize info bar with config data
-            self._init_info_bar()
+            # push_screen() only *schedules* the dashboard's compose/mount —
+            # it hasn't happened yet when this line runs, so #info_bar
+            # doesn't exist in the DOM yet and query_one() would raise.
+            # call_after_refresh() defers until after that mount completes.
+            self.call_after_refresh(self._init_info_bar)
             self.run_worker(self._run_scan, thread=True)
         else:
             self.push_screen("setup")
@@ -43,7 +46,7 @@ class GhostReconApp(App):
         """Called by TargetSetupScreen once the user presses Start Scan."""
         self.scan_config = config
         self.push_screen("dashboard")
-        self._init_info_bar()
+        self.call_after_refresh(self._init_info_bar)
         self.run_worker(self._run_scan, thread=True)
 
     def _init_info_bar(self):
@@ -55,8 +58,8 @@ class GhostReconApp(App):
             info_bar.target_name = self.scan_config.get("target", "—")
             info_bar.ai_active = bool(self.scan_config.get("api_key"))
             info_bar.start_timer()
-        except Exception:
-            pass
+        except Exception as e:
+            self.notify(f"Info bar init failed: {e}", severity="warning")
             
     def _run_scan(self) -> None:
         from core.session import ScanSession
@@ -69,7 +72,11 @@ class GhostReconApp(App):
             def _print(self, *args, **kwargs):
                 msg = " ".join(str(a) for a in args)
                 if msg:
-                    self.callback("log", {"text": msg})
+                    # Tag the line with whichever module is running on this
+                    # thread (set by ScanSession._run_module) so the TUI can
+                    # route it to that module's own log box instead of one
+                    # shared stream where parallel modules' output interleaves.
+                    self.callback("log", {"text": msg, "module": self.current_module})
                 
         ui = TUIEmitter(self._handle_event)
         
@@ -93,6 +100,7 @@ class GhostReconApp(App):
             fresh_recon=self.scan_config.get("fresh_recon", False),
             recon_cache_ttl=self.scan_config.get("recon_cache_ttl", 6 * 3600),
             sign_reports=self.scan_config.get("sign_reports", False),
+            resume=self.scan_config.get("resume", False),
         )
         try:
             session.run()
@@ -198,14 +206,24 @@ class GhostReconApp(App):
                     pass
                 
             elif event_type == "log":
-                # Dump logs into a rich log inside tool execution panel
+                # Route each line into its own module's log box (tagged by
+                # TUIEmitter via ui.current_module). Modules run in parallel
+                # threads and previously shared one RichLog, so lines from
+                # whichever module happened to print last landed under
+                # whichever module's section header happened to print last —
+                # not necessarily the same module. Lines with no module tag
+                # (overall scan phase headers, the final summary) go in a
+                # fixed "general" box instead.
                 panel = dashboard.query_one("#tool_execution_panel")
-                from textual.widgets import RichLog
+                from textual.widgets import RichLog, Collapsible
+                module = data.get("module")
+                box_id = f"modlog_{module}" if module else "modlog_general"
                 try:
-                    log_widget = panel.query_one(RichLog)
-                except:
-                    log_widget = RichLog(highlight=True, markup=True, wrap=True)
-                    panel.mount(log_widget)
+                    log_widget = panel.query_one(f"#{box_id}", RichLog)
+                except Exception:
+                    title = module.replace("_", " ").upper() if module else "GENERAL"
+                    log_widget = RichLog(highlight=True, markup=True, wrap=True, id=box_id)
+                    panel.mount(Collapsible(log_widget, title=title, collapsed=False))
                 log_widget.write(data.get("text", ""))
                 
             elif event_type == "scan_completed":

@@ -221,7 +221,17 @@ RichLog {
     background: $bg;
     color: $text-dim;
     padding: 1;
-    height: 100%;
+    /* BUG FIX: `height: 100%` resolves against each RichLog's immediate
+       parent — a Collapsible's Contents container, which is itself
+       height: auto (sized to its children). A percentage height inside an
+       auto-sized parent is circular, so Textual resolves it to 0: every
+       module's log widget mounted with real height 0, meaning every line
+       ui.* wrote into it (and the whole scan's output) was buffered but
+       never had any space to render — confirmed via a headless pilot test
+       showing `Size(width=24, height=0)` on a populated RichLog. A fixed
+       height gives the Contents container something concrete to size
+       around instead of a self-referential percentage. */
+    height: 16;
 }
 
 /* ── Target setup ── */

@@ -116,6 +116,8 @@ Get a free NVIDIA NIM API key at: https://build.nvidia.com/
                              help='How long (seconds) cached recon data for a target stays valid (default: 21600 = 6h)')
     scan_group.add_argument('--diff',              action='store_true',
                              help='Continuous/diff mode — compare this scan against the most recent previous scan of the same target and report only what changed (new/fixed findings)')
+    scan_group.add_argument('--resume',            action='store_true',
+                             help='Resume an interrupted scan of this target — skips modules already attempted and restores their findings from the checkpoint left in --output-dir (a scan that ran to completion has none; a killed/crashed one does)')
     scan_group.add_argument('--sign-reports',      action='store_true',
                              help='Hash + Ed25519-sign the JSON/Markdown report output (.sig sidecar files) so they can be verified untampered later — requires the cryptography package')
     scan_group.add_argument('--verify-report',     metavar='PATH',
@@ -417,6 +419,7 @@ def run_headless(args, ui, api_key):
         recon_cache_ttl=args.recon_cache_ttl,
         diff_mode=args.diff,
         sign_reports=args.sign_reports,
+        resume=args.resume,
     )
 
     try:
@@ -606,6 +609,7 @@ def main():
                 "fresh_recon": args.fresh_recon,
                 "recon_cache_ttl": args.recon_cache_ttl,
                 "sign_reports": args.sign_reports,
+                "resume": args.resume,
             }
 
             app = GhostReconApp(config=tui_config)

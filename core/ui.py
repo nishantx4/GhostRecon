@@ -35,6 +35,22 @@ class UI:
         self._lock = threading.Lock()
         self._spinner_active = False
         self._spinner_thread = None
+        # Which module is currently printing on *this* thread. Modules run
+        # in parallel (one OS thread per module, see ScanSession._run_module),
+        # so this has to be thread-local — a plain attribute would get
+        # stomped on by whichever thread sets it last, and lines from one
+        # module would get tagged (and in the TUI, displayed) under another
+        # module's section.
+        self._module_ctx = threading.local()
+
+    def set_module(self, name):
+        """Tag subsequent ui.* calls on the current thread as belonging to
+        this module. Call with None to clear."""
+        self._module_ctx.name = name
+
+    @property
+    def current_module(self):
+        return getattr(self._module_ctx, "name", None)
 
     def c(self, color, text):
         if self.no_color:

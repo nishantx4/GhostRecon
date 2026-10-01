@@ -35,6 +35,10 @@ class TargetSetupScreen(Screen):
                 Input(value="10", id="thread_input"),
                 Label("Auth Header (optional — scan authenticated areas):", classes="section-label"),
                 Input(placeholder='X-Auth-Token: abc123  (or  Cookie: session=abc123)', id="auth_header_input"),
+                Checkbox(
+                    "Resume previous interrupted scan of this target (if one was left incomplete)",
+                    id="resume_checkbox", value=False,
+                ),
                 classes="input-group"
             ),
             Horizontal(
@@ -117,4 +121,5 @@ class TargetSetupScreen(Screen):
             "output_dir": "./ghostrecon_output",
             "auth_headers": auth_headers,
             "auth_cookies": auth_cookies,
+            "resume": self.query_one("#resume_checkbox", Checkbox).value,
         })

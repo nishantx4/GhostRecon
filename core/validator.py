@@ -458,8 +458,31 @@ class Validator:
             from bs4 import BeautifulSoup
             soup = BeautifulSoup(body, "html.parser")
 
-            # Check if it's inside a <script> tag
+            # Check if it's inside a <script> tag.
+            # BUG FIX: this treated ANY <script> tag as a JS-execution
+            # context regardless of its `type` attribute. Modern frameworks
+            # (Next.js's `__NEXT_DATA__`, JSON-LD structured data, Angular/
+            # Vue inline state) embed page data in `<script type="application/
+            # json">` / "application/ld+json" blocks that the browser never
+            # executes as JavaScript — it's inert text the app later
+            # JSON.parses. Reflecting a raw, unescaped payload into one of
+            # those blocks (e.g. a `?referrer=` query param serialized
+            # verbatim into __NEXT_DATA__ on every single page of a Next.js
+            # site) was flagged "exploitable, HIGH confidence, js_context"
+            # even though no script ever ran — confirmed against a live
+            # Next.js target where this fired on ~2000 pages for the same
+            # harmless tracking param, with zero of the saved PoC screenshots
+            # showing the alert() dialog actually fire. Only non-executable
+            # script types are excluded here; an explicit executable type
+            # (or no type at all, which defaults to JS) still counts.
+            NON_EXECUTABLE_SCRIPT_TYPES = (
+                "application/json", "application/ld+json", "text/template",
+                "text/x-template", "text/html", "application/xml",
+            )
             for script in soup.find_all("script"):
+                script_type = (script.get("type") or "").strip().lower()
+                if script_type in NON_EXECUTABLE_SCRIPT_TYPES:
+                    continue
                 if script.string and payload in script.string:
                     return {"exploitable": True, "context": "js_context", "confidence": "HIGH", "confidence_score": 85, "reason": "Payload reflected inside <script> tag"}
 

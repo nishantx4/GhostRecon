@@ -12,6 +12,7 @@ Runs before any scan module to establish:
 import re
 import time
 import uuid
+import threading
 import statistics
 import hashlib
 from dataclasses import dataclass, field
@@ -231,7 +232,22 @@ class BaselineProfiler:
         return profile
 
     def _get(self, url: str) -> Any:
-        """Safe HTTP GET with timeout."""
+        """Safe HTTP GET with a real wall-clock deadline.
+
+        `requests`' own `timeout=` only bounds the gap *between* socket
+        reads, not the call's total duration — a server that drips the
+        response slowly (a Cloudflare/WAF challenge page, a slow-TTFB CDN)
+        can keep each individual read just under the limit while the whole
+        call runs for minutes. Baseline profiling runs before any module
+        starts and before a single progress event fires, so one such call
+        made the entire scan look hung with 0/N modules and no logs for as
+        long as the server felt like trickling bytes — confirmed live
+        against a Cloudflare-fronted target (one fingerprint call took 90+s
+        while `timeout=10` was set). Run the request on a daemon thread and
+        give up past a hard multiple of the configured timeout instead —
+        the thread can't be cancelled mid-socket-read, but abandoning it
+        (rather than the whole scan waiting on it) is what actually matters.
+        """
         if not self.session:
             return None
         try:
@@ -239,10 +255,24 @@ class BaselineProfiler:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         except Exception:
             pass
-        try:
-            return self.session.get(url, timeout=self.timeout, allow_redirects=True)
-        except Exception:
+
+        result = {}
+        def _do():
+            try:
+                result['resp'] = self.session.get(url, timeout=self.timeout, allow_redirects=True)
+            except Exception:
+                result['resp'] = None
+
+        deadline = max(self.timeout * 3, 15)
+        t = threading.Thread(target=_do, daemon=True)
+        t.start()
+        t.join(deadline)
+        if t.is_alive():
+            if self.ui:
+                self.ui.warn(f"{url} exceeded {deadline}s wall-clock — treating as unreachable for "
+                              f"this check (server may be slow-dripping the response)")
             return None
+        return result.get('resp')
 
     def _profile_default_response(self, profile: BaselineProfile):
         """Capture the default homepage response fingerprint."""

@@ -390,13 +390,22 @@ class XSSModule(BaseModule):
             from core.validator import Validator
             validator = Validator()
             result = validator.validate_reflection(body, payload)
-            if result.get("exploitable"):
-                return True
-            if result.get("context") not in ("unknown", "none"):
-                # Validator reached a definitive verdict (e.g. safely encoded,
-                # trapped in a comment, contained by quotes) — trust it rather
-                # than falling through to the much weaker string-only checks.
-                return False
+            # BUG FIX: a successful, decisive DOM analysis that returned
+            # context="unknown" (reflected, but the validator couldn't place
+            # it in an executable sink — e.g. plain text inside a page body,
+            # or inside a <script type="application/json"> data block) used
+            # to fall through to the much weaker string-only fallback below,
+            # which doesn't know about script `type` or real DOM structure
+            # at all. On a Next.js target that embeds every page's query
+            # string into a `<script type="application/json">` __NEXT_DATA__
+            # block, that meant a `referrer=` param got "confirmed" as
+            # executable XSS on ~2000 separate pages even though the payload
+            # never ran as JavaScript — every saved PoC screenshot shows a
+            # normal rendered page, never an alert() dialog. The validator
+            # already did a real DOM-aware analysis here; only fall back to
+            # the dumb heuristic when it couldn't run at all (bs4 missing,
+            # parse error), not just because it came back inconclusive.
+            return bool(result.get("exploitable"))
         except Exception:
             pass
 

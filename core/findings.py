@@ -94,6 +94,38 @@ class FindingsDB:
                 
         return True
 
+    def restore(self, findings):
+        """Bulk-load already-validated finding dicts from a scan checkpoint
+        (ScanSession's --resume support) — these were already recorded
+        (deduplicated, scored, FP-penalty-adjusted) by the run that got
+        interrupted, so this re-seeds dedup state and renumbers ids without
+        re-running add()'s validation. Called once, before any module of the
+        resumed run has a chance to add() a new finding, so `findings` is
+        the full restored set at call time."""
+        restored = []
+        with self._lock:
+            for f in findings:
+                key = (f['title'].lower().strip(), f['url'].lower().strip())
+                if key in self._seen:
+                    continue
+                self._seen.add(key)
+                nf = dict(f)
+                nf['id'] = len(self.findings) + 1
+                self.findings.append(nf)
+                restored.append(nf)
+
+        if self.event_callback:
+            for nf in restored:
+                try:
+                    self.event_callback("finding_added", nf)
+                except Exception:
+                    pass
+            try:
+                self.event_callback("severity_updated", self.severity_counts())
+            except Exception:
+                pass
+        return len(restored)
+
     def by_severity(self, sev):
         return [f for f in self.findings if f['severity'] == sev]
 

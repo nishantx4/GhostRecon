@@ -4,6 +4,7 @@ ScanSession — orchestrates all scan modules, manages findings, triggers AI ana
 import os
 import time
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
@@ -188,7 +189,7 @@ class ScanSession:
                  auth_headers_b=None, auth_cookies_b=None,
                  parallel_modules=True, module_workers=None,
                  fresh_recon=False, recon_cache_ttl=6 * 3600,
-                 diff_mode=False, sign_reports=False):
+                 diff_mode=False, sign_reports=False, resume=False):
         self.target     = self._normalize_target(target)
         self.api_key    = api_key
         self.auth_headers = dict(auth_headers or {})
@@ -224,7 +225,17 @@ class ScanSession:
         self.recon_cache_ttl = recon_cache_ttl
         self.diff_mode = diff_mode
         self.sign_reports = sign_reports
+        self.resume = resume
         self._last_risk_score = 0
+        # Which modules this run has already attempted (succeeded OR
+        # failed — a module that's broken against this target shouldn't be
+        # retried forever on every --resume). Guards the checkpoint file
+        # written to disk after each module so an interrupted scan (killed,
+        # crashed, Ctrl+C) can pick back up instead of re-running all ~39
+        # modules from scratch. See _checkpoint_path/_save_checkpoint/
+        # _load_checkpoint/_clear_checkpoint below.
+        self._completed_modules = set()
+        self._checkpoint_lock = threading.Lock()
         self.ui         = ui or UI()
         self.start_time = None
         self.event_callback = event_callback # For TUI updates
@@ -279,11 +290,94 @@ class ScanSession:
             except Exception:
                 pass
 
+    # ── Scan checkpoint / resume ────────────────────────────────────────────
+    # There was previously no way to continue an interrupted scan — killing
+    # the process (or it crashing) partway through a 39-module run meant the
+    # next scan of the same target always restarted at module 1, even though
+    # findings from the earlier modules were already gone. This persists
+    # which modules have been attempted (and their findings) to a small JSON
+    # file next to the scan output after every module, so --resume (CLI) /
+    # the TUI's "Resume" checkbox can skip what's already done.
+    def _checkpoint_path(self):
+        base = self.target
+        for ch in (':', '/', '\\', '*', '?', '"', '<', '>', '|'):
+            base = base.replace(ch, '_')
+        return os.path.join(self.output_dir, f".ghostrecon_checkpoint_{base}.json")
+
+    def _load_checkpoint(self):
+        path = self._checkpoint_path()
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def _save_checkpoint(self):
+        """Called after every module attempt (success or failure) — see
+        _run_module. Written frequently rather than once at the end since
+        the whole point is surviving a crash/kill mid-scan."""
+        path = self._checkpoint_path()
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+            with self._checkpoint_lock:
+                data = {
+                    'target': self.target,
+                    'modules': self.modules,
+                    'completed': sorted(self._completed_modules),
+                    'findings': list(self.db.findings),
+                    'saved_at': datetime.now().isoformat(),
+                }
+            tmp_path = path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp_path, path)  # atomic — never leaves a half-written checkpoint
+        except Exception:
+            pass  # checkpointing is best-effort and must never break a scan
+
+    def _clear_checkpoint(self):
+        """Called once the scan reaches _save_results() — a fully completed
+        scan has nothing left to resume."""
+        path = self._checkpoint_path()
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
     def run(self):
         self.start_time = time.time()
         os.makedirs(self.output_dir, exist_ok=True)
 
         self._emit("scan_started", {"target": self.target, "modules": self.modules})
+
+        # ── Resume: pick up an interrupted earlier scan of this target ──────
+        # Previously there was no way to continue a killed/crashed scan — the
+        # next run always restarted all ~39 modules from scratch even though
+        # the earlier run's findings were already gone. --resume (CLI) / the
+        # TUI's "Resume" checkbox loads the checkpoint _save_checkpoint() left
+        # behind after each module attempt (see _run_module), restores its
+        # findings, and skips modules already attempted this time around.
+        # 'recon' and 'report' always re-run regardless — recon is cheap on a
+        # repeat run thanks to its own separate crawl cache (recon_cache_ttl),
+        # and report needs to re-aggregate the restored + newly-found findings.
+        if self.resume:
+            ckpt = self._load_checkpoint()
+            if ckpt and set(ckpt.get('modules', [])) == set(self.modules):
+                done = set(ckpt.get('completed', []))
+                restored = self.db.restore(ckpt.get('findings', []))
+                self._completed_modules |= done
+                self.ui.ok(f"Resuming previous scan — {len(done)}/{len(self.modules)} module(s) "
+                           f"already attempted, {restored} finding(s) restored "
+                           f"(checkpoint saved {ckpt.get('saved_at', 'unknown time')})")
+                for m in done:
+                    self._emit("module_completed", {"module": m})
+            elif ckpt:
+                self.ui.info("Found a checkpoint for this target, but it was for a different module "
+                             "selection — ignoring it and starting fresh.")
+            else:
+                self.ui.info("--resume requested but no checkpoint found for this target — starting fresh.")
 
         # Seed any user-supplied auth (--header/--cookie) before anything
         # runs. Every module also checks/adds to this: recon.py adds static
@@ -342,7 +436,8 @@ class ScanSession:
 
         recon_first = [m for m in ordered if m == 'recon']
         report_last = [m for m in ordered if m == 'report']
-        rest        = [m for m in ordered if m not in ('recon', 'report')]
+        rest        = [m for m in ordered if m not in ('recon', 'report')
+                       and m not in self._completed_modules]
         # Smarter scheduling: a flat concurrent batch still bottlenecks on
         # its slowest member — if a module with a long, mostly-idle wait
         # (OOB SSRF's ~15s interactsh poll, raw-socket smuggling's ~2.5s/
@@ -385,6 +480,9 @@ class ScanSession:
         if self.diff_mode:
             self._print_diff_summary(json_path)
         self._record_history()
+        # Scan ran to completion — nothing left to resume. A scan killed
+        # before reaching here leaves the checkpoint in place for next time.
+        self._clear_checkpoint()
         self._emit("scan_completed", {"duration": time.time() - self.start_time, "findings": len(self.db.findings)})
 
     def _record_history(self):
@@ -518,31 +616,50 @@ class ScanSession:
         concerns) are handled here so a crashed/interrupted module can't
         take down the whole ThreadPoolExecutor batch."""
         self._emit("module_started", {"module": mod_name})
+        # Tag every ui.* call made on this thread with the module that's
+        # running on it, so parallel modules (each on their own thread)
+        # don't get their output attributed to whichever other module's
+        # section header happened to print most recently. See UI.set_module.
+        self.ui.set_module(mod_name)
         try:
-            ModClass = MODULE_MAP[mod_name]
-            mod = ModClass(
-                target=self.target,
-                db=self.db,
-                ui=self.ui,
-                context=self.context,
-                timeout=self.timeout,
-                delay=self.delay,
-                threads=self.threads,
-                verbose=self.verbose,
-                ai=self.ai,
-                output_dir=self.output_dir,
-            )
-            if hasattr(mod, 'event_callback'):
-                mod.event_callback = self.event_callback
-            mod.run()
-        except Exception as e:
-            self.ui.error(f"Module '{mod_name}' crashed: {e}")
-            if self.verbose:
-                import traceback
-                traceback.print_exc()
-            self._emit("module_failed", {"module": mod_name, "error": str(e)})
-            return
-        self._emit("module_completed", {"module": mod_name})
+            try:
+                ModClass = MODULE_MAP[mod_name]
+                mod = ModClass(
+                    target=self.target,
+                    db=self.db,
+                    ui=self.ui,
+                    context=self.context,
+                    timeout=self.timeout,
+                    delay=self.delay,
+                    threads=self.threads,
+                    verbose=self.verbose,
+                    ai=self.ai,
+                    output_dir=self.output_dir,
+                )
+                if hasattr(mod, 'event_callback'):
+                    mod.event_callback = self.event_callback
+                mod.run()
+            except Exception as e:
+                self.ui.error(f"Module '{mod_name}' crashed: {e}")
+                if self.verbose:
+                    import traceback
+                    traceback.print_exc()
+                self._emit("module_failed", {"module": mod_name, "error": str(e)})
+                return
+            self._emit("module_completed", {"module": mod_name})
+        finally:
+            # Record this module as attempted (whether it succeeded, failed,
+            # or crashed) and checkpoint immediately — see _checkpoint_path
+            # and the --resume handling in run(). Checkpointing after every
+            # module rather than once at the end is the whole point: it's
+            # what survives a kill/crash partway through a big preset.
+            self._completed_modules.add(mod_name)
+            self._save_checkpoint()
+            # Non-parallel modules ('report', and the first module when a
+            # scan starts) run on the *main* thread. Leaving the tag set
+            # would misattribute later main-thread-only output (the final
+            # summary, AI chain analysis) to whichever module ran last.
+            self.ui.set_module(None)
 
     def _run_ai_chain_analysis(self):
         if not self.db.findings:
